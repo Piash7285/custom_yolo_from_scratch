@@ -1,0 +1,24 @@
+# Python and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# IDE state
+.idea/
+.vscode/
+
+# Local datasets, checkpoints, and experiment outputs
+datasets/
+fsoco_bounding_boxes_train/
+fsoco_analysis*.json
+checkpoints/
+runs/
+outputs/
+*.pt
+*.pth
+*.onnx
+
+# System files
+.DS_Store
+Thumbs.db

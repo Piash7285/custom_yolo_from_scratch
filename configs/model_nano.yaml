@@ -1,0 +1,9 @@
+# First scratch-trained model. Image dimensions must be divisible by 32.
+name: nano
+input_size: 640
+num_classes: 80
+width_multiplier: 0.50
+depth_multiplier: 1
+neck_channels: 128
+reg_max: 16
+strides: [8, 16, 32]

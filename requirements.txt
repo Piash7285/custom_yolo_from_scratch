@@ -1,0 +1,6 @@
+# Install a CUDA-compatible PyTorch build separately using pytorch.org/get-started/locally.
+# Then install the remaining project dependencies with this file.
+PyYAML>=6.0
+Pillow>=10.0
+numpy>=1.26
+tqdm>=4.66

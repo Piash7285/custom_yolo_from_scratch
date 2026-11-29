@@ -1,0 +1,11 @@
+{
+  "seed": 42,
+  "policy": "fixed whole-team holdout; keep all images from a team in exactly one split",
+  "train_teams": [
+    "ampera", "amz", "aristurtle", "bauman", "bme", "dhen", "dtu", "eufs",
+    "ff", "frt", "fsb", "fsbizkaia", "gfr", "iitb", "ka", "kth", "mms", "msm",
+    "prc", "prom", "racetech", "tuwr", "ugent", "ugr", "ulm", "unicamp", "unipg", "uop", "wfm"
+  ],
+  "validation_teams": ["asurt", "eco", "ecurieaix", "orion", "penn", "umsae"],
+  "test_teams": ["baltic", "epflrt", "mad", "pwrrt", "rennstall", "ugatu"]
+}

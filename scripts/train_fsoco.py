@@ -1,0 +1,255 @@
+"""End-to-end FSOCO cone detector training run.
+
+Edit the settings below, then run: .venv\\Scripts\\python.exe scripts\\train_fsoco.py
+Set MAX_TRAIN_IMAGES and MAX_VALIDATION_IMAGES to None to use complete splits.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+import os
+import random
+import sys
+import time
+from collections import deque, defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import torch
+from PIL import Image, ImageDraw
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+from data.fsoco import FSOCOData, FSOCOTrainDataset, collate_fsoco
+from data.sampler import FSOCOBatchSampler
+from models import FSOCOConeDetector
+from models.fsoco_loss import STRIDES, fsoco_detection_loss
+
+
+# Run settings: these defaults finish quickly and prove the full pipeline works.
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DATASET_ROOT = Path(os.environ.get("FSOCO_DATASET_ROOT", PROJECT_ROOT / "fsoco_bounding_boxes_train"))
+SPLIT_FILE = Path(os.environ.get("FSOCO_SPLIT_FILE", PROJECT_ROOT / "configs" / "fsoco_split.json"))
+OUTPUT_DIR = Path(os.environ.get("FSOCO_OUTPUT_DIR", PROJECT_ROOT / "outputs" / "fsoco_training_poc"))
+EPOCHS = 2
+MAX_TRAIN_IMAGES = None
+MAX_VALIDATION_IMAGES = None
+MAX_PIXELS = 262_144
+BATCH_SIZE = 64
+LEARNING_RATE = 0.001
+RANDOM_SEED = 42
+NUM_WORKERS = 0
+PREVIEW_COUNT = 6
+
+
+def choose_diverse_records(data: FSOCOData, indexes, limit: int | None, seed: int):
+    """Take a deterministic, round-robin sample across team/sequence chunks."""
+    if limit is None or limit >= len(indexes):
+        return tuple(indexes)
+    queues = defaultdict(list)
+    for index in indexes:
+        record = data.records[index]
+        queues[(record.team, record.sequence, record.sequence_chunk)].append(index)
+    rng = random.Random(seed)
+    active_queues = list(queues.values())
+    for queue in active_queues:
+        rng.shuffle(queue)
+    rng.shuffle(active_queues)
+    active = deque(deque(queue) for queue in active_queues)
+    chosen = []
+    while active and len(chosen) < limit:
+        queue = active.popleft()
+        chosen.append(queue.popleft())
+        if queue:
+            active.append(queue)
+    return tuple(chosen)
+
+
+def decode_predictions(outputs, image_index: int, score_threshold: float = 0.10):
+    """Decode a small set of high-confidence boxes for visual inspection."""
+    candidates = []
+    for output, stride in zip(outputs, STRIDES):
+        prediction = output[image_index].float()
+        scores = prediction[4].sigmoid().flatten()
+        count = min(150, scores.numel())
+        scores, indexes = scores.topk(count)
+        keep = scores >= score_threshold
+        scores, indexes = scores[keep], indexes[keep]
+        if not len(scores):
+            continue
+        grid_h, grid_w = prediction.shape[-2:]
+        gy, gx = torch.div(indexes, grid_w, rounding_mode="floor"), indexes % grid_w
+        values = prediction[:4].permute(1, 2, 0).reshape(-1, 4)[indexes]
+        center_x = (gx + values[:, 0]) * stride
+        center_y = (gy + values[:, 1]) * stride
+        width = values[:, 2].clamp(-5, 5).exp() * stride
+        height = values[:, 3].clamp(-5, 5).exp() * stride
+        boxes = torch.stack((center_x - width / 2, center_y - height / 2,
+                             center_x + width / 2, center_y + height / 2), dim=1)
+        candidates.extend((float(score), box.tolist()) for score, box in zip(scores.cpu(), boxes.cpu()))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    selected = []
+    while candidates and len(selected) < 20:
+        score, box = candidates.pop(0)
+        selected.append((score, box))
+        remaining = []
+        for other_score, other in candidates:
+            ix1, iy1 = max(box[0], other[0]), max(box[1], other[1])
+            ix2, iy2 = min(box[2], other[2]), min(box[3], other[3])
+            intersection = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+            area_a = max(0, box[2] - box[0]) * max(0, box[3] - box[1])
+            area_b = max(0, other[2] - other[0]) * max(0, other[3] - other[1])
+            if intersection / max(area_a + area_b - intersection, 1e-6) < 0.5:
+                remaining.append((other_score, other))
+        candidates = remaining
+    return selected
+
+
+def save_previews(model, dataset, device):
+    """Save a few original-size validation images with labels and predictions."""
+    preview_dir = OUTPUT_DIR / "validation_previews"
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    model.eval()
+    with torch.inference_mode():
+        preview_indexes = tqdm(range(min(PREVIEW_COUNT, len(dataset))), desc="Saving previews", unit="image")
+        for sample_index in preview_indexes:
+            sample = dataset[sample_index]
+            image_tensor = sample["image"].unsqueeze(0).to(device)
+            with torch.amp.autocast(device_type=device.type, enabled=device.type == "cuda"):
+                outputs = model(image_tensor)
+            predictions = decode_predictions(outputs, 0)
+            image = Image.open(sample["image_path"]).convert("RGB")
+            draw = ImageDraw.Draw(image)
+            scale = sample["scale"]
+            for box in sample["boxes"].tolist():
+                x1, y1, x2, y2 = (coordinate / scale for coordinate in box)
+                draw.rectangle((x1, y1, x2, y2), outline="#00ff55", width=3)
+                draw.text((x1, max(0, y1 - 14)), "label", fill="#00ff55")
+            for score, box in predictions:
+                x1, y1, x2, y2 = (coordinate / scale for coordinate in box)
+                x1, x2 = min(max(x1, 0), image.width), min(max(x2, 0), image.width)
+                y1, y2 = min(max(y1, 0), image.height), min(max(y2, 0), image.height)
+                draw.rectangle((x1, y1, x2, y2), outline="#ff3030", width=2)
+                draw.text((x1, max(0, y1 - 14)), f"cone {score:.2f}", fill="#ff3030")
+            if not predictions:
+                draw.text((16, 16), "No prediction above 0.10 confidence", fill="#ff3030")
+            image.save(preview_dir / f"{sample_index + 1:02d}_{sample['team']}_{sample['frame_number']}.jpg")
+
+
+def run_epoch(model, loader, device, description, optimizer=None, scaler=None):
+    training = optimizer is not None
+    model.train(training)
+    loss_sums = torch.zeros(3, dtype=torch.float64)
+    batch_count = positive_count = 0
+    progress = tqdm(loader, desc=description, unit="batch", leave=False, dynamic_ncols=True)
+    for batch in progress:
+        images = batch["images"].to(device, non_blocking=True)
+        if training:
+            optimizer.zero_grad(set_to_none=True)
+        with torch.set_grad_enabled(training):
+            with torch.amp.autocast(device_type=device.type, enabled=device.type == "cuda"):
+                outputs = model(images)
+            loss, confidence_loss, box_loss, positives = fsoco_detection_loss(
+                outputs, batch["boxes"], images.shape[-2], images.shape[-1]
+            )
+            if training:
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+        loss_sums += torch.tensor([loss.item(), confidence_loss.item(), box_loss.item()], dtype=torch.float64)
+        batch_count += 1
+        positive_count += positives
+        progress.set_postfix(loss=f"{loss.item():.3f}", box=f"{box_loss.item():.3f}", cones=positive_count)
+    if batch_count == 0:
+        raise RuntimeError("The data loader produced no batches.")
+    return (loss_sums / batch_count).tolist(), positive_count
+
+
+def main():
+    random.seed(RANDOM_SEED)
+    torch.manual_seed(RANDOM_SEED)
+    if not DATASET_ROOT.is_dir():
+        raise FileNotFoundError(f"Dataset folder not found: {DATASET_ROOT}")
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'}")
+    print("Reading annotations and building team split...")
+
+    split_config = json.loads(SPLIT_FILE.read_text(encoding="utf-8"))
+    if MAX_TRAIN_IMAGES is None or MAX_VALIDATION_IMAGES is None:
+        images_per_team = None
+    else:
+        images_per_team = max(
+            math.ceil(MAX_TRAIN_IMAGES / len(split_config["train_teams"])),
+            math.ceil(MAX_VALIDATION_IMAGES / len(split_config["validation_teams"])),
+            1,
+        )
+    data = FSOCOData(DATASET_ROOT, chunk_size=10, lazy_annotations=True,
+                     max_images_per_team=images_per_team, seed=RANDOM_SEED, progress=True)
+    split = data.split_by_team(set(split_config["validation_teams"]), set(split_config["test_teams"]))
+    missing_train_teams = set(split_config["train_teams"]) - set(data.teams)
+    if missing_train_teams:
+        raise ValueError(f"Training teams missing from dataset: {sorted(missing_train_teams)}")
+
+    train_indices = choose_diverse_records(data, split["train"], MAX_TRAIN_IMAGES, RANDOM_SEED)
+    val_indices = choose_diverse_records(data, split["validation"], MAX_VALIDATION_IMAGES, RANDOM_SEED + 1)
+    train_data = FSOCOTrainDataset(data, train_indices, max_pixels=MAX_PIXELS, stride=32)
+    val_data = FSOCOTrainDataset(data, val_indices, max_pixels=MAX_PIXELS, stride=32)
+    batch_sampler = FSOCOBatchSampler(train_data, BATCH_SIZE, seed=RANDOM_SEED)
+    val_batch_sampler = FSOCOBatchSampler(val_data, BATCH_SIZE, seed=RANDOM_SEED + 99)
+    train_loader = DataLoader(train_data, batch_sampler=batch_sampler, num_workers=NUM_WORKERS,
+                              collate_fn=collate_fsoco, pin_memory=device.type == "cuda")
+    val_loader = DataLoader(val_data, batch_sampler=val_batch_sampler, num_workers=NUM_WORKERS,
+                            collate_fn=collate_fsoco, pin_memory=device.type == "cuda")
+
+    print(f"Samples: train {len(train_data)} (selected from {len(split['train'])} indexed), "
+          f"validation {len(val_data)} (selected from {len(split['validation'])} indexed), "
+          f"test held out ({len(split['test'])} indexed)")
+    print(f"Epochs: {EPOCHS}; batch size: {BATCH_SIZE}; pixel budget: {MAX_PIXELS:,}")
+    model = FSOCOConeDetector().to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=0.0005)
+    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+    history_path = OUTPUT_DIR / "loss_history.csv"
+    best_val_loss = float("inf")
+    started = time.time()
+
+    with history_path.open("w", newline="", encoding="utf-8") as history_file:
+        writer = csv.writer(history_file)
+        writer.writerow(("epoch", "train_loss", "train_confidence", "train_box", "validation_loss", "train_positive_assignments"))
+        for epoch in range(EPOCHS):
+            batch_sampler.set_epoch(epoch)
+            train_losses, positive_count = run_epoch(
+                model, train_loader, device, f"Train {epoch + 1}/{EPOCHS}", optimizer, scaler
+            )
+            validation_losses, _ = run_epoch(
+                model, val_loader, device, f"Validate {epoch + 1}/{EPOCHS}"
+            )
+            writer.writerow((epoch + 1, *train_losses, validation_losses[0], positive_count))
+            history_file.flush()
+            checkpoint = {
+                "epoch": epoch + 1,
+                "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "validation_loss": validation_losses[0],
+                "settings": {"max_pixels": MAX_PIXELS, "strides": list(STRIDES), "num_classes": 1},
+            }
+            torch.save(checkpoint, OUTPUT_DIR / "last.pt")
+            if validation_losses[0] < best_val_loss:
+                best_val_loss = validation_losses[0]
+                torch.save(checkpoint, OUTPUT_DIR / "best.pt")
+            print(f"Epoch {epoch + 1}/{EPOCHS} | train {train_losses[0]:.4f} "
+                  f"(conf {train_losses[1]:.4f}, box {train_losses[2]:.4f}) | "
+                  f"val {validation_losses[0]:.4f} | assigned cones {positive_count}")
+
+    save_previews(model, val_data, device)
+    print(f"Finished in {(time.time() - started) / 60:.1f} min")
+    print(f"Checkpoint: {OUTPUT_DIR / 'best.pt'}")
+    print(f"Loss log: {history_path}")
+    print(f"Validation previews: {OUTPUT_DIR / 'validation_previews'}")
+
+
+if __name__ == "__main__":
+    main()

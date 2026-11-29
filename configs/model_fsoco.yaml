@@ -1,0 +1,10 @@
+# Separate one-class detector configuration for the FSOCO cone task.
+name: fsoco_nano
+input_channels: 3
+num_classes: 1
+width_multiplier: 0.5
+depth: 1
+neck_channels: 64
+prediction_values: [center_x_offset, center_y_offset, log_width, log_height, cone_confidence]
+strides: [4, 8, 16]
+input_alignment: 32

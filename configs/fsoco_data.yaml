@@ -1,0 +1,9 @@
+# FSOCO preprocessing and loader defaults for the one-class cone detector.
+dataset_root: fsoco_bounding_boxes_train
+detector_classes: [cone]
+preserve_original_classes: true
+max_pixels_per_image: 262144
+pad_to_stride: 32
+sequence_chunk_size: 10
+batch_size: 8
+validation_teams_file: configs/fsoco_split.json
