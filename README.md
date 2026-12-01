@@ -94,7 +94,7 @@ to use the complete splits. Local defaults use the full splits, two epochs, a
 the notebook below to set a longer total target and divide it into saved
 chunks.
 
-Each completed epoch saves `last.pt` (model, optimizer, AMP scaler, and history)
+Each completed epoch saves `last_epoch.pt` (model, optimizer, AMP scaler, and history)
 and updates `best.pt`. To continue training, set `FSOCO_RESUME_FROM` to a
 `last.pt` checkpoint before launching the script. `EPOCHS` is the number of
 additional epochs for that launch. A fresh local run does not resume unless
@@ -108,19 +108,14 @@ enough training to judge detector quality.
 ## Run full training on Kaggle
 
 Use [kaggle_train_fsoco.ipynb](kaggle_train_fsoco.ipynb) as the Kaggle Notebook.
-Attach the FSOCO dataset, enable a GPU, set `DATASET_ROOT` in the parameter
-cell to the folder whose immediate children are team folders, and run the
-notebook. It clones the code from GitHub and controls the full epoch target,
-per-run epoch chunk, batch size, pixel limit, learning rate, and model size from
-that cell. The example target is 100 epochs in five-epoch chunks; adjust it to
-your experiment.
-
-Each completed epoch saves `last.pt` and `best.pt`. After each chunk finishes,
-save a Notebook Version with outputs. Attach that run's Notebook Output as an
-input for the next chunk; the notebook finds its `last.pt` and resumes. Outputs
-go to `/kaggle/working`, while attached inputs under `/kaggle/input` are
-read-only. Kaggle GPU sessions have a runtime limit, so use chunks that finish
-before it rather than relying on an interrupted session to preserve files.
+Attach the FSOCO dataset, enable a GPU, set `DATASET_ROOT` to the folder whose
+immediate children are team folders, and run. The notebook has no epoch-count
+cap by default. It runs until a configurable wall-clock safety margin, saves
+`last_epoch.pt` and `best.pt` after every epoch, then exits cleanly so the
+Notebook Version can preserve the outputs. Attach that Notebook Output to the
+next run; the notebook finds `last_epoch.pt` and resumes. Kaggle's attached
+inputs are read-only, so checkpoints are saved under `/kaggle/working` and
+preserved through completed Notebook Versions.
 
 ## Dataset direction
 

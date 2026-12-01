@@ -44,8 +44,19 @@ def optional_int_setting(name: str, default: int | None) -> int | None:
     return None if value.strip().lower() in ("", "none") else int(value)
 
 
-EPOCHS = int(os.environ.get("FSOCO_EPOCHS", "2"))  # additional epochs this run
+def optional_float_setting(name: str, default: float | None) -> float | None:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return None if value.strip().lower() in ("", "none") else float(value)
+
+
+EPOCHS = optional_int_setting("FSOCO_EPOCHS", 2)  # None means no epoch-count cap
 TOTAL_EPOCHS = optional_int_setting("FSOCO_TOTAL_EPOCHS", None)
+MAX_RUN_HOURS = optional_float_setting("FSOCO_MAX_RUN_HOURS", None)
+FINISH_BUFFER_MINUTES = int(os.environ.get("FSOCO_FINISH_BUFFER_MINUTES", "60"))
+MIN_EPOCH_ESTIMATE_MINUTES = int(os.environ.get("FSOCO_MIN_EPOCH_ESTIMATE_MINUTES", "60"))
+AUTO_RESUME = os.environ.get("FSOCO_AUTO_RESUME", "false").strip().lower() in ("1", "true", "yes")
 MAX_TRAIN_IMAGES = optional_int_setting("FSOCO_MAX_TRAIN_IMAGES", None)
 MAX_VALIDATION_IMAGES = optional_int_setting("FSOCO_MAX_VALIDATION_IMAGES", None)
 MAX_PIXELS = int(os.environ.get("FSOCO_MAX_PIXELS", "262144"))
@@ -195,6 +206,7 @@ def save_checkpoint(path: Path, checkpoint: dict):
 
 
 def main():
+    script_started = time.perf_counter()
     random.seed(RANDOM_SEED)
     torch.manual_seed(RANDOM_SEED)
     if not DATASET_ROOT.is_dir():
@@ -244,12 +256,16 @@ def main():
     start_epoch = 0
     best_val_loss = float("inf")
     history_rows = []
+    resume_from = RESUME_FROM
+    if resume_from is None and AUTO_RESUME:
+        local_checkpoints = (OUTPUT_DIR / "last_epoch.pt", OUTPUT_DIR / "last.pt")
+        resume_from = next((path for path in local_checkpoints if path.is_file()), None)
     architecture = {"model_width": MODEL_WIDTH, "model_depth": MODEL_DEPTH,
                     "neck_channels": NECK_CHANNELS, "strides": list(STRIDES), "num_classes": 1}
-    if RESUME_FROM is not None:
-        if not RESUME_FROM.is_file():
-            raise FileNotFoundError(f"Resume checkpoint not found: {RESUME_FROM}")
-        saved = torch.load(RESUME_FROM, map_location="cpu", weights_only=True)
+    if resume_from is not None:
+        if not resume_from.is_file():
+            raise FileNotFoundError(f"Resume checkpoint not found: {resume_from}")
+        saved = torch.load(resume_from, map_location="cpu", weights_only=True)
         saved_settings = saved.get("settings", {})
         for setting, value in architecture.items():
             if setting in saved_settings and saved_settings[setting] != value:
@@ -265,7 +281,7 @@ def main():
         best_val_loss = float(saved.get("best_val_loss", saved.get("validation_loss", float("inf"))))
         history_rows = list(saved.get("history", []))
         if not history_rows:
-            previous_history = RESUME_FROM.parent / history_path.name
+            previous_history = resume_from.parent / history_path.name
             if previous_history.is_file():
                 with previous_history.open("r", newline="", encoding="utf-8") as old_file:
                     for row in csv.DictReader(old_file):
@@ -274,24 +290,39 @@ def main():
                             row["validation_loss"], row.get("validation_confidence", ""),
                             row.get("validation_box", ""), row["train_positive_assignments"],
                         ))
-        print(f"Resuming from {RESUME_FROM} (completed epoch {start_epoch})", flush=True)
+        print(f"Resuming from {resume_from} (completed epoch {start_epoch})", flush=True)
 
     started = time.time()
-    total_epochs = TOTAL_EPOCHS if TOTAL_EPOCHS is not None else start_epoch + EPOCHS
-    run_end_epoch = min(start_epoch + EPOCHS, total_epochs)
-    if start_epoch >= total_epochs:
-        print(f"Target already reached: checkpoint is at epoch {start_epoch}, target is {total_epochs}.", flush=True)
-    for epoch in range(start_epoch, run_end_epoch):
+    epoch = start_epoch
+    epochs_this_run = 0
+    last_epoch_seconds = None
+    while True:
+        if EPOCHS is not None and epochs_this_run >= EPOCHS:
+            print(f"Completed this run's {EPOCHS} epoch limit.", flush=True)
+            break
+        if TOTAL_EPOCHS is not None and epoch >= TOTAL_EPOCHS:
+            print(f"Reached the total target of {TOTAL_EPOCHS} epochs.", flush=True)
+            break
+        if MAX_RUN_HOURS is not None:
+            elapsed = time.perf_counter() - script_started
+            minimum_epoch_seconds = MIN_EPOCH_ESTIMATE_MINUTES * 60
+            estimated_epoch_seconds = max(last_epoch_seconds or 0, minimum_epoch_seconds)
+            finish_buffer_seconds = FINISH_BUFFER_MINUTES * 60
+            if elapsed + estimated_epoch_seconds + finish_buffer_seconds >= MAX_RUN_HOURS * 3600:
+                print("Stopping before the session safety limit so this run can finish and save its outputs.", flush=True)
+                break
+
+        epoch_label = str(epoch + 1) if TOTAL_EPOCHS is None else f"{epoch + 1}/{TOTAL_EPOCHS}"
         epoch_started = time.perf_counter()
-        print(f"\n{'=' * 12} Epoch {epoch + 1}/{total_epochs} {'=' * 12}", flush=True)
+        print(f"\n{'=' * 12} Epoch {epoch_label} {'=' * 12}", flush=True)
         print(f"Training: {len(train_data):,} images, {len(train_loader):,} batches", flush=True)
         batch_sampler.set_epoch(epoch)
         train_losses, positive_count = run_epoch(
-            model, train_loader, device, f"Train {epoch + 1}/{total_epochs}", optimizer, scaler
+            model, train_loader, device, f"Train {epoch_label}", optimizer, scaler
         )
         print(f"Validation: {len(val_data):,} images, {len(val_loader):,} batches", flush=True)
         validation_losses, _ = run_epoch(
-            model, val_loader, device, f"Validate {epoch + 1}/{total_epochs}"
+            model, val_loader, device, f"Validate {epoch_label}"
         )
         history_rows.append((epoch + 1, *train_losses, *validation_losses, positive_count))
         with history_path.open("w", newline="", encoding="utf-8") as history_file:
@@ -314,20 +345,25 @@ def main():
             "history": history_rows,
             "settings": {"max_pixels": MAX_PIXELS, **architecture},
         }
-        save_checkpoint(OUTPUT_DIR / "last.pt", checkpoint)
+        save_checkpoint(OUTPUT_DIR / "last_epoch.pt", checkpoint)
         if is_best:
             save_checkpoint(OUTPUT_DIR / "best.pt", checkpoint)
-        print(f"Completed epoch {epoch + 1}/{total_epochs} in {time.perf_counter() - epoch_started:.1f}s", flush=True)
+        epoch_seconds = time.perf_counter() - epoch_started
+        print(f"Completed epoch {epoch_label} in {epoch_seconds:.1f}s", flush=True)
         print(f"  Train loss: {train_losses[0]:.4f} "
               f"(confidence {train_losses[1]:.4f}, boxes {train_losses[2]:.4f})", flush=True)
         print(f"  Val loss:   {validation_losses[0]:.4f} "
               f"(confidence {validation_losses[1]:.4f}, boxes {validation_losses[2]:.4f})", flush=True)
         print(f"  Ground-truth boxes assigned: {positive_count:,}; best val loss: {best_val_loss:.4f}", flush=True)
-        print(f"  Checkpoints: {OUTPUT_DIR / 'last.pt'} and {OUTPUT_DIR / 'best.pt'}", flush=True)
+        print(f"  Checkpoints: {OUTPUT_DIR / 'last_epoch.pt'} and {OUTPUT_DIR / 'best.pt'}", flush=True)
+        last_epoch_seconds = epoch_seconds
+        epoch += 1
+        epochs_this_run += 1
 
     save_previews(model, val_data, device)
     print(f"Finished in {(time.time() - started) / 60:.1f} min", flush=True)
-    print(f"Checkpoint: {OUTPUT_DIR / 'best.pt'}", flush=True)
+    print(f"Latest checkpoint: {OUTPUT_DIR / 'last_epoch.pt'}", flush=True)
+    print(f"Best checkpoint: {OUTPUT_DIR / 'best.pt'}", flush=True)
     print(f"Loss log: {history_path}", flush=True)
     print(f"Validation previews: {OUTPUT_DIR / 'validation_previews'}", flush=True)
 
