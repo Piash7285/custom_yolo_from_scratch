@@ -89,8 +89,10 @@ The script uses the whole-team split and the size-aware, sequence-interleaving
 sampler; test teams stay untouched. Edit the settings at the top of
 `scripts/train_fsoco.py`. Set `MAX_TRAIN_IMAGES` and `MAX_VALIDATION_IMAGES`
 to small values such as 32 and 12 for a quick proof of concept, or to `None`
-to use the complete splits. The current settings use the full splits, two
-epochs, a 262,144-pixel limit per image, and batch size 8.
+to use the complete splits. Local defaults use the full splits, two epochs, a
+262,144-pixel limit per image, and batch size 64. For a full Kaggle run, use
+the notebook below to set a longer total target and divide it into saved
+chunks.
 
 Each completed epoch saves `last.pt` (model, optimizer, AMP scaler, and history)
 and updates `best.pt`. To continue training, set `FSOCO_RESUME_FROM` to a
@@ -103,44 +105,22 @@ under `outputs/fsoco_training_poc/`. Green boxes are labels; red boxes are
 predictions. Two epochs confirm the pipeline works together, but are not
 enough training to judge detector quality.
 
-## Run it on Kaggle
+## Run full training on Kaggle
 
-Create a private Kaggle Dataset for the FSOCO folder and another for this
-project's code (or use a GitHub checkout). Do not include `.venv`, local
-outputs, or a second copy of the image dataset in the code upload. Create a
-Kaggle Notebook, attach both datasets, and select a GPU in the Notebook's
-Settings. Kaggle makes attached sources available under `/kaggle/input`, which
-is read-only; keep training outputs under `/kaggle/working`.
+Use [kaggle_train_fsoco.ipynb](kaggle_train_fsoco.ipynb) as the Kaggle Notebook.
+Attach the FSOCO dataset, enable a GPU, set `DATASET_ROOT` in the parameter
+cell to the folder whose immediate children are team folders, and run the
+notebook. It clones the code from GitHub and controls the full epoch target,
+per-run epoch chunk, batch size, pixel limit, learning rate, and model size from
+that cell. The example target is 100 epochs in five-epoch chunks; adjust it to
+your experiment.
 
-In a notebook cell, inspect the mounted folder names and set the two paths:
-
-```python
-from pathlib import Path
-import os
-import subprocess
-import sys
-import torch
-
-print("GPU available:", torch.cuda.is_available())
-print(*Path("/kaggle/input").iterdir(), sep="\n")
-
-CODE_ROOT = Path("/kaggle/input/yolo-from-scratch-code")
-DATASET_ROOT = Path("/kaggle/input/fsoco-dataset/fsoco_bounding_boxes_train")
-os.environ["FSOCO_DATASET_ROOT"] = str(DATASET_ROOT)
-os.environ["FSOCO_OUTPUT_DIR"] = "/kaggle/working/fsoco_training_poc"
-# To resume, attach a previous run's Notebook Output and point to its last.pt:
-# os.environ["FSOCO_RESUME_FROM"] = "/kaggle/input/previous-run/fsoco_training_poc/last.pt"
-
-subprocess.run([sys.executable, str(CODE_ROOT / "scripts" / "train_fsoco.py")], check=True)
-```
-
-Change the example paths to match the names shown in `/kaggle/input`. The data
-path should point to the directory whose immediate children are team folders;
-the code path should contain `scripts`, `models`, `data`, and `configs`. The
-split file is read from the code dataset. Save a notebook version with output
-enabled when training finishes to preserve the checkpoint and logs. Add that
-Notebook Output as an input to a later run and set `FSOCO_RESUME_FROM` to its
-`last.pt` to continue from the next epoch.
+Each completed epoch saves `last.pt` and `best.pt`. After each chunk finishes,
+save a Notebook Version with outputs. Attach that run's Notebook Output as an
+input for the next chunk; the notebook finds its `last.pt` and resumes. Outputs
+go to `/kaggle/working`, while attached inputs under `/kaggle/input` are
+read-only. Kaggle GPU sessions have a runtime limit, so use chunks that finish
+before it rather than relying on an interrupted session to preserve files.
 
 ## Dataset direction
 

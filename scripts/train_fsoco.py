@@ -29,21 +29,35 @@ from models import FSOCOConeDetector
 from models.fsoco_loss import STRIDES, fsoco_detection_loss
 
 
-# Run settings: these defaults finish quickly and prove the full pipeline works.
+# Local defaults; the Kaggle notebook can override these through environment variables.
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATASET_ROOT = Path(os.environ.get("FSOCO_DATASET_ROOT", PROJECT_ROOT / "fsoco_bounding_boxes_train"))
 SPLIT_FILE = Path(os.environ.get("FSOCO_SPLIT_FILE", PROJECT_ROOT / "configs" / "fsoco_split.json"))
 OUTPUT_DIR = Path(os.environ.get("FSOCO_OUTPUT_DIR", PROJECT_ROOT / "outputs" / "fsoco_training_poc"))
 RESUME_FROM = Path(os.environ["FSOCO_RESUME_FROM"]) if os.environ.get("FSOCO_RESUME_FROM") else None
-EPOCHS = 2
-MAX_TRAIN_IMAGES = None
-MAX_VALIDATION_IMAGES = None
-MAX_PIXELS = 262_144
-BATCH_SIZE = 64
-LEARNING_RATE = 0.001
-RANDOM_SEED = 42
-NUM_WORKERS = 0
-PREVIEW_COUNT = 6
+
+
+def optional_int_setting(name: str, default: int | None) -> int | None:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return None if value.strip().lower() in ("", "none") else int(value)
+
+
+EPOCHS = int(os.environ.get("FSOCO_EPOCHS", "2"))  # additional epochs this run
+TOTAL_EPOCHS = optional_int_setting("FSOCO_TOTAL_EPOCHS", None)
+MAX_TRAIN_IMAGES = optional_int_setting("FSOCO_MAX_TRAIN_IMAGES", None)
+MAX_VALIDATION_IMAGES = optional_int_setting("FSOCO_MAX_VALIDATION_IMAGES", None)
+MAX_PIXELS = int(os.environ.get("FSOCO_MAX_PIXELS", "262144"))
+BATCH_SIZE = int(os.environ.get("FSOCO_BATCH_SIZE", "64"))
+LEARNING_RATE = float(os.environ.get("FSOCO_LEARNING_RATE", "0.001"))
+WEIGHT_DECAY = float(os.environ.get("FSOCO_WEIGHT_DECAY", "0.0005"))
+RANDOM_SEED = int(os.environ.get("FSOCO_RANDOM_SEED", "42"))
+NUM_WORKERS = int(os.environ.get("FSOCO_NUM_WORKERS", "0"))
+PREVIEW_COUNT = int(os.environ.get("FSOCO_PREVIEW_COUNT", "6"))
+MODEL_WIDTH = float(os.environ.get("FSOCO_MODEL_WIDTH", "0.5"))
+MODEL_DEPTH = int(os.environ.get("FSOCO_MODEL_DEPTH", "1"))
+NECK_CHANNELS = int(os.environ.get("FSOCO_NECK_CHANNELS", "64"))
 
 
 def choose_diverse_records(data: FSOCOData, indexes, limit: int | None, seed: int):
@@ -220,21 +234,31 @@ def main():
     print(f"Samples: train {len(train_data)} (selected from {len(split['train'])} indexed), "
           f"validation {len(val_data)} (selected from {len(split['validation'])} indexed), "
           f"test held out ({len(split['test'])} indexed)", flush=True)
-    print(f"Run: {EPOCHS} epochs; batch size {BATCH_SIZE}; max {MAX_PIXELS:,} pixels per image; "
-          f"learning rate {LEARNING_RATE:g}", flush=True)
-    model = FSOCOConeDetector().to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=0.0005)
+    print(f"Run: {EPOCHS} additional epochs; batch size {BATCH_SIZE}; "
+          f"max {MAX_PIXELS:,} pixels per image; learning rate {LEARNING_RATE:g}", flush=True)
+    model = FSOCOConeDetector(width_multiplier=MODEL_WIDTH, depth=MODEL_DEPTH,
+                              neck_channels=NECK_CHANNELS).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     history_path = OUTPUT_DIR / "loss_history.csv"
     start_epoch = 0
     best_val_loss = float("inf")
     history_rows = []
+    architecture = {"model_width": MODEL_WIDTH, "model_depth": MODEL_DEPTH,
+                    "neck_channels": NECK_CHANNELS, "strides": list(STRIDES), "num_classes": 1}
     if RESUME_FROM is not None:
         if not RESUME_FROM.is_file():
             raise FileNotFoundError(f"Resume checkpoint not found: {RESUME_FROM}")
         saved = torch.load(RESUME_FROM, map_location="cpu", weights_only=True)
+        saved_settings = saved.get("settings", {})
+        for setting, value in architecture.items():
+            if setting in saved_settings and saved_settings[setting] != value:
+                raise ValueError(f"Checkpoint {setting} is {saved_settings[setting]}, but this run uses {value}")
         model.load_state_dict(saved["model_state_dict"])
         optimizer.load_state_dict(saved["optimizer_state_dict"])
+        for parameter_group in optimizer.param_groups:
+            parameter_group["lr"] = LEARNING_RATE
+            parameter_group["weight_decay"] = WEIGHT_DECAY
         if "scaler_state_dict" in saved:
             scaler.load_state_dict(saved["scaler_state_dict"])
         start_epoch = int(saved["epoch"])
@@ -253,8 +277,11 @@ def main():
         print(f"Resuming from {RESUME_FROM} (completed epoch {start_epoch})", flush=True)
 
     started = time.time()
-    total_epochs = start_epoch + EPOCHS
-    for epoch in range(start_epoch, total_epochs):
+    total_epochs = TOTAL_EPOCHS if TOTAL_EPOCHS is not None else start_epoch + EPOCHS
+    run_end_epoch = min(start_epoch + EPOCHS, total_epochs)
+    if start_epoch >= total_epochs:
+        print(f"Target already reached: checkpoint is at epoch {start_epoch}, target is {total_epochs}.", flush=True)
+    for epoch in range(start_epoch, run_end_epoch):
         epoch_started = time.perf_counter()
         print(f"\n{'=' * 12} Epoch {epoch + 1}/{total_epochs} {'=' * 12}", flush=True)
         print(f"Training: {len(train_data):,} images, {len(train_loader):,} batches", flush=True)
@@ -285,7 +312,7 @@ def main():
             "validation_loss": validation_losses[0],
             "best_val_loss": best_val_loss,
             "history": history_rows,
-            "settings": {"max_pixels": MAX_PIXELS, "strides": list(STRIDES), "num_classes": 1},
+            "settings": {"max_pixels": MAX_PIXELS, **architecture},
         }
         save_checkpoint(OUTPUT_DIR / "last.pt", checkpoint)
         if is_best:

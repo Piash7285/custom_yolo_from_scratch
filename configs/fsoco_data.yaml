@@ -5,5 +5,5 @@ preserve_original_classes: true
 max_pixels_per_image: 262144
 pad_to_stride: 32
 sequence_chunk_size: 10
-batch_size: 8
+batch_size: 64
 validation_teams_file: configs/fsoco_split.json
