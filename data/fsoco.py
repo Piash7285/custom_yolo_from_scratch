@@ -6,6 +6,7 @@ import json
 import math
 import random
 import re
+import sys
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -95,7 +96,8 @@ class FSOCOData:
             raise FileNotFoundError(f"FSOCO dataset directory not found: {self.root}")
         pending = []
         team_dirs = sorted(path for path in self.root.iterdir() if path.is_dir())
-        team_iterator = tqdm(team_dirs, desc="Indexing FSOCO teams", unit="team", disable=not progress)
+        team_iterator = tqdm(team_dirs, desc="Indexing FSOCO teams", unit="team", disable=not progress,
+                             file=sys.stdout, dynamic_ncols=True)
         for team_number, team_dir in enumerate(team_iterator):
             team_iterator.set_postfix_str(team_dir.name)
             image_dir, ann_dir = team_dir / "img", team_dir / "ann"

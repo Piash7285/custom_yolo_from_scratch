@@ -92,6 +92,12 @@ to small values such as 32 and 12 for a quick proof of concept, or to `None`
 to use the complete splits. The current settings use the full splits, two
 epochs, a 262,144-pixel limit per image, and batch size 8.
 
+Each completed epoch saves `last.pt` (model, optimizer, AMP scaler, and history)
+and updates `best.pt`. To continue training, set `FSOCO_RESUME_FROM` to a
+`last.pt` checkpoint before launching the script. `EPOCHS` is the number of
+additional epochs for that launch. A fresh local run does not resume unless
+you explicitly set that variable.
+
 The run writes `best.pt`, `last.pt`, `loss_history.csv`, and validation images
 under `outputs/fsoco_training_poc/`. Green boxes are labels; red boxes are
 predictions. Two epochs confirm the pipeline works together, but are not
@@ -122,6 +128,8 @@ CODE_ROOT = Path("/kaggle/input/yolo-from-scratch-code")
 DATASET_ROOT = Path("/kaggle/input/fsoco-dataset/fsoco_bounding_boxes_train")
 os.environ["FSOCO_DATASET_ROOT"] = str(DATASET_ROOT)
 os.environ["FSOCO_OUTPUT_DIR"] = "/kaggle/working/fsoco_training_poc"
+# To resume, attach a previous run's Notebook Output and point to its last.pt:
+# os.environ["FSOCO_RESUME_FROM"] = "/kaggle/input/previous-run/fsoco_training_poc/last.pt"
 
 subprocess.run([sys.executable, str(CODE_ROOT / "scripts" / "train_fsoco.py")], check=True)
 ```
@@ -130,7 +138,9 @@ Change the example paths to match the names shown in `/kaggle/input`. The data
 path should point to the directory whose immediate children are team folders;
 the code path should contain `scripts`, `models`, `data`, and `configs`. The
 split file is read from the code dataset. Save a notebook version with output
-enabled when training finishes to preserve the checkpoint and logs.
+enabled when training finishes to preserve the checkpoint and logs. Add that
+Notebook Output as an input to a later run and set `FSOCO_RESUME_FROM` to its
+`last.pt` to continue from the next epoch.
 
 ## Dataset direction
 

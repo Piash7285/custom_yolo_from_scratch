@@ -34,6 +34,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATASET_ROOT = Path(os.environ.get("FSOCO_DATASET_ROOT", PROJECT_ROOT / "fsoco_bounding_boxes_train"))
 SPLIT_FILE = Path(os.environ.get("FSOCO_SPLIT_FILE", PROJECT_ROOT / "configs" / "fsoco_split.json"))
 OUTPUT_DIR = Path(os.environ.get("FSOCO_OUTPUT_DIR", PROJECT_ROOT / "outputs" / "fsoco_training_poc"))
+RESUME_FROM = Path(os.environ["FSOCO_RESUME_FROM"]) if os.environ.get("FSOCO_RESUME_FROM") else None
 EPOCHS = 2
 MAX_TRAIN_IMAGES = None
 MAX_VALIDATION_IMAGES = None
@@ -114,7 +115,8 @@ def save_previews(model, dataset, device):
     preview_dir.mkdir(parents=True, exist_ok=True)
     model.eval()
     with torch.inference_mode():
-        preview_indexes = tqdm(range(min(PREVIEW_COUNT, len(dataset))), desc="Saving previews", unit="image")
+        preview_indexes = tqdm(range(min(PREVIEW_COUNT, len(dataset))), desc="Saving previews", unit="image",
+                                file=sys.stdout, dynamic_ncols=True)
         for sample_index in preview_indexes:
             sample = dataset[sample_index]
             image_tensor = sample["image"].unsqueeze(0).to(device)
@@ -144,7 +146,8 @@ def run_epoch(model, loader, device, description, optimizer=None, scaler=None):
     model.train(training)
     loss_sums = torch.zeros(3, dtype=torch.float64)
     batch_count = positive_count = 0
-    progress = tqdm(loader, desc=description, unit="batch", leave=False, dynamic_ncols=True)
+    progress = tqdm(loader, desc=description, unit="batch", leave=True, dynamic_ncols=True,
+                    file=sys.stdout)
     for batch in progress:
         images = batch["images"].to(device, non_blocking=True)
         if training:
@@ -162,10 +165,19 @@ def run_epoch(model, loader, device, description, optimizer=None, scaler=None):
         loss_sums += torch.tensor([loss.item(), confidence_loss.item(), box_loss.item()], dtype=torch.float64)
         batch_count += 1
         positive_count += positives
-        progress.set_postfix(loss=f"{loss.item():.3f}", box=f"{box_loss.item():.3f}", cones=positive_count)
+        progress.set_postfix(
+            avg_loss=f"{loss_sums[0].item() / batch_count:.3f}",
+            batch_loss=f"{loss.item():.3f}", assigned=positive_count,
+        )
     if batch_count == 0:
         raise RuntimeError("The data loader produced no batches.")
     return (loss_sums / batch_count).tolist(), positive_count
+
+
+def save_checkpoint(path: Path, checkpoint: dict):
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    torch.save(checkpoint, temporary_path)
+    temporary_path.replace(path)
 
 
 def main():
@@ -175,8 +187,8 @@ def main():
         raise FileNotFoundError(f"Dataset folder not found: {DATASET_ROOT}")
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Device: {torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'}")
-    print("Reading annotations and building team split...")
+    print(f"Device: {torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'}", flush=True)
+    print("Reading annotations and building team split...", flush=True)
 
     split_config = json.loads(SPLIT_FILE.read_text(encoding="utf-8"))
     if MAX_TRAIN_IMAGES is None or MAX_VALIDATION_IMAGES is None:
@@ -207,48 +219,90 @@ def main():
 
     print(f"Samples: train {len(train_data)} (selected from {len(split['train'])} indexed), "
           f"validation {len(val_data)} (selected from {len(split['validation'])} indexed), "
-          f"test held out ({len(split['test'])} indexed)")
-    print(f"Epochs: {EPOCHS}; batch size: {BATCH_SIZE}; pixel budget: {MAX_PIXELS:,}")
+          f"test held out ({len(split['test'])} indexed)", flush=True)
+    print(f"Run: {EPOCHS} epochs; batch size {BATCH_SIZE}; max {MAX_PIXELS:,} pixels per image; "
+          f"learning rate {LEARNING_RATE:g}", flush=True)
     model = FSOCOConeDetector().to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=0.0005)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     history_path = OUTPUT_DIR / "loss_history.csv"
+    start_epoch = 0
     best_val_loss = float("inf")
-    started = time.time()
+    history_rows = []
+    if RESUME_FROM is not None:
+        if not RESUME_FROM.is_file():
+            raise FileNotFoundError(f"Resume checkpoint not found: {RESUME_FROM}")
+        saved = torch.load(RESUME_FROM, map_location="cpu", weights_only=True)
+        model.load_state_dict(saved["model_state_dict"])
+        optimizer.load_state_dict(saved["optimizer_state_dict"])
+        if "scaler_state_dict" in saved:
+            scaler.load_state_dict(saved["scaler_state_dict"])
+        start_epoch = int(saved["epoch"])
+        best_val_loss = float(saved.get("best_val_loss", saved.get("validation_loss", float("inf"))))
+        history_rows = list(saved.get("history", []))
+        if not history_rows:
+            previous_history = RESUME_FROM.parent / history_path.name
+            if previous_history.is_file():
+                with previous_history.open("r", newline="", encoding="utf-8") as old_file:
+                    for row in csv.DictReader(old_file):
+                        history_rows.append((
+                            row["epoch"], row["train_loss"], row["train_confidence"], row["train_box"],
+                            row["validation_loss"], row.get("validation_confidence", ""),
+                            row.get("validation_box", ""), row["train_positive_assignments"],
+                        ))
+        print(f"Resuming from {RESUME_FROM} (completed epoch {start_epoch})", flush=True)
 
-    with history_path.open("w", newline="", encoding="utf-8") as history_file:
-        writer = csv.writer(history_file)
-        writer.writerow(("epoch", "train_loss", "train_confidence", "train_box", "validation_loss", "train_positive_assignments"))
-        for epoch in range(EPOCHS):
-            batch_sampler.set_epoch(epoch)
-            train_losses, positive_count = run_epoch(
-                model, train_loader, device, f"Train {epoch + 1}/{EPOCHS}", optimizer, scaler
-            )
-            validation_losses, _ = run_epoch(
-                model, val_loader, device, f"Validate {epoch + 1}/{EPOCHS}"
-            )
-            writer.writerow((epoch + 1, *train_losses, validation_losses[0], positive_count))
-            history_file.flush()
-            checkpoint = {
-                "epoch": epoch + 1,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "validation_loss": validation_losses[0],
-                "settings": {"max_pixels": MAX_PIXELS, "strides": list(STRIDES), "num_classes": 1},
-            }
-            torch.save(checkpoint, OUTPUT_DIR / "last.pt")
-            if validation_losses[0] < best_val_loss:
-                best_val_loss = validation_losses[0]
-                torch.save(checkpoint, OUTPUT_DIR / "best.pt")
-            print(f"Epoch {epoch + 1}/{EPOCHS} | train {train_losses[0]:.4f} "
-                  f"(conf {train_losses[1]:.4f}, box {train_losses[2]:.4f}) | "
-                  f"val {validation_losses[0]:.4f} | assigned cones {positive_count}")
+    started = time.time()
+    total_epochs = start_epoch + EPOCHS
+    for epoch in range(start_epoch, total_epochs):
+        epoch_started = time.perf_counter()
+        print(f"\n{'=' * 12} Epoch {epoch + 1}/{total_epochs} {'=' * 12}", flush=True)
+        print(f"Training: {len(train_data):,} images, {len(train_loader):,} batches", flush=True)
+        batch_sampler.set_epoch(epoch)
+        train_losses, positive_count = run_epoch(
+            model, train_loader, device, f"Train {epoch + 1}/{total_epochs}", optimizer, scaler
+        )
+        print(f"Validation: {len(val_data):,} images, {len(val_loader):,} batches", flush=True)
+        validation_losses, _ = run_epoch(
+            model, val_loader, device, f"Validate {epoch + 1}/{total_epochs}"
+        )
+        history_rows.append((epoch + 1, *train_losses, *validation_losses, positive_count))
+        with history_path.open("w", newline="", encoding="utf-8") as history_file:
+            writer = csv.writer(history_file)
+            writer.writerow(("epoch", "train_loss", "train_confidence", "train_box",
+                             "validation_loss", "validation_confidence", "validation_box",
+                             "train_positive_assignments"))
+            writer.writerows(history_rows)
+
+        is_best = validation_losses[0] < best_val_loss
+        if is_best:
+            best_val_loss = validation_losses[0]
+        checkpoint = {
+            "epoch": epoch + 1,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scaler_state_dict": scaler.state_dict(),
+            "validation_loss": validation_losses[0],
+            "best_val_loss": best_val_loss,
+            "history": history_rows,
+            "settings": {"max_pixels": MAX_PIXELS, "strides": list(STRIDES), "num_classes": 1},
+        }
+        save_checkpoint(OUTPUT_DIR / "last.pt", checkpoint)
+        if is_best:
+            save_checkpoint(OUTPUT_DIR / "best.pt", checkpoint)
+        print(f"Completed epoch {epoch + 1}/{total_epochs} in {time.perf_counter() - epoch_started:.1f}s", flush=True)
+        print(f"  Train loss: {train_losses[0]:.4f} "
+              f"(confidence {train_losses[1]:.4f}, boxes {train_losses[2]:.4f})", flush=True)
+        print(f"  Val loss:   {validation_losses[0]:.4f} "
+              f"(confidence {validation_losses[1]:.4f}, boxes {validation_losses[2]:.4f})", flush=True)
+        print(f"  Ground-truth boxes assigned: {positive_count:,}; best val loss: {best_val_loss:.4f}", flush=True)
+        print(f"  Checkpoints: {OUTPUT_DIR / 'last.pt'} and {OUTPUT_DIR / 'best.pt'}", flush=True)
 
     save_previews(model, val_data, device)
-    print(f"Finished in {(time.time() - started) / 60:.1f} min")
-    print(f"Checkpoint: {OUTPUT_DIR / 'best.pt'}")
-    print(f"Loss log: {history_path}")
-    print(f"Validation previews: {OUTPUT_DIR / 'validation_previews'}")
+    print(f"Finished in {(time.time() - started) / 60:.1f} min", flush=True)
+    print(f"Checkpoint: {OUTPUT_DIR / 'best.pt'}", flush=True)
+    print(f"Loss log: {history_path}", flush=True)
+    print(f"Validation previews: {OUTPUT_DIR / 'validation_previews'}", flush=True)
 
 
 if __name__ == "__main__":
