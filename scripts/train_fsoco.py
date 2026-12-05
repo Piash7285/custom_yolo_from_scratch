@@ -26,7 +26,15 @@ from tqdm import tqdm
 from data.fsoco import FSOCOData, FSOCOTrainDataset, collate_fsoco
 from data.sampler import FSOCOBatchSampler
 from models import FSOCOConeDetector
-from models.fsoco_loss import STRIDES, fsoco_detection_loss
+from models.fsoco_loss import (
+    LOSS_VERSION,
+    REG_MAX,
+    STRIDES,
+    decode_box_distances,
+    flatten_predictions,
+    fsoco_detection_loss,
+    make_anchors,
+)
 
 
 # Local defaults; the Kaggle notebook can override these through environment variables.
@@ -95,27 +103,15 @@ def choose_diverse_records(data: FSOCOData, indexes, limit: int | None, seed: in
 
 
 def decode_predictions(outputs, image_index: int, score_threshold: float = 0.10):
-    """Decode a small set of high-confidence boxes for visual inspection."""
-    candidates = []
-    for output, stride in zip(outputs, STRIDES):
-        prediction = output[image_index].float()
-        scores = prediction[4].sigmoid().flatten()
-        count = min(150, scores.numel())
-        scores, indexes = scores.topk(count)
-        keep = scores >= score_threshold
-        scores, indexes = scores[keep], indexes[keep]
-        if not len(scores):
-            continue
-        grid_h, grid_w = prediction.shape[-2:]
-        gy, gx = torch.div(indexes, grid_w, rounding_mode="floor"), indexes % grid_w
-        values = prediction[:4].permute(1, 2, 0).reshape(-1, 4)[indexes]
-        center_x = (gx + values[:, 0]) * stride
-        center_y = (gy + values[:, 1]) * stride
-        width = values[:, 2].clamp(-5, 5).exp() * stride
-        height = values[:, 3].clamp(-5, 5).exp() * stride
-        boxes = torch.stack((center_x - width / 2, center_y - height / 2,
-                             center_x + width / 2, center_y + height / 2), dim=1)
-        candidates.extend((float(score), box.tolist()) for score, box in zip(scores.cpu(), boxes.cpu()))
+    """Decode direct-distance boxes and apply class-agnostic NMS for previewing."""
+    box_distances, class_logits = flatten_predictions(outputs)
+    anchors, stride_tensor = make_anchors(outputs, STRIDES)
+    boxes = decode_box_distances(box_distances, anchors, stride_tensor)[image_index]
+    scores = class_logits[image_index].float().sigmoid()
+    scores, indexes = scores.topk(min(300, scores.numel()))
+    keep = scores >= score_threshold
+    scores, indexes = scores[keep], indexes[keep]
+    candidates = [(float(score), box.tolist()) for score, box in zip(scores.cpu(), boxes[indexes].cpu())]
     candidates.sort(key=lambda item: item[0], reverse=True)
     selected = []
     while candidates and len(selected) < 20:
@@ -169,7 +165,7 @@ def save_previews(model, dataset, device):
 def run_epoch(model, loader, device, description, optimizer=None, scaler=None):
     training = optimizer is not None
     model.train(training)
-    loss_sums = torch.zeros(3, dtype=torch.float64)
+    loss_sums = torch.zeros(4, dtype=torch.float64)
     batch_count = positive_count = 0
     progress = tqdm(loader, desc=description, unit="batch", leave=True, dynamic_ncols=True,
                     file=sys.stdout)
@@ -180,19 +176,22 @@ def run_epoch(model, loader, device, description, optimizer=None, scaler=None):
         with torch.set_grad_enabled(training):
             with torch.amp.autocast(device_type=device.type, enabled=device.type == "cuda"):
                 outputs = model(images)
-            loss, confidence_loss, box_loss, positives = fsoco_detection_loss(
+            loss, class_loss, box_loss, distance_loss, positives = fsoco_detection_loss(
                 outputs, batch["boxes"], images.shape[-2], images.shape[-1]
             )
             if training:
                 scaler.scale(loss).backward()
                 scaler.step(optimizer)
                 scaler.update()
-        loss_sums += torch.tensor([loss.item(), confidence_loss.item(), box_loss.item()], dtype=torch.float64)
+        loss_sums += torch.tensor(
+            [loss.item(), class_loss.item(), box_loss.item(), distance_loss.item()], dtype=torch.float64
+        )
         batch_count += 1
         positive_count += positives
         progress.set_postfix(
             avg_loss=f"{loss_sums[0].item() / batch_count:.3f}",
             batch_loss=f"{loss.item():.3f}", assigned=positive_count,
+            cls=f"{class_loss.item():.3f}", box=f"{box_loss.item():.3f}", l1=f"{distance_loss.item():.3f}",
         )
     if batch_count == 0:
         raise RuntimeError("The data loader produced no batches.")
@@ -203,6 +202,24 @@ def save_checkpoint(path: Path, checkpoint: dict):
     temporary_path = path.with_suffix(path.suffix + ".tmp")
     torch.save(checkpoint, temporary_path)
     temporary_path.replace(path)
+
+
+def warm_start_compatible_weights(model, saved_checkpoint):
+    """Reuse compatible feature weights from the previous five-channel head model."""
+    old_state = saved_checkpoint.get("model_state_dict", {})
+    current_state = model.state_dict()
+    compatible = {
+        name: value for name, value in old_state.items()
+        if name in current_state
+        and value.shape == current_state[name].shape
+        and name.startswith(("backbone.", "neck.", "head.stems."))
+    }
+    model.load_state_dict(compatible, strict=False)
+    print(
+        f"Warm-started {len(compatible)} compatible backbone/neck/stem tensors; "
+        "optimizer and epoch count restart for the new YOLO26-style loss.",
+        flush=True,
+    )
 
 
 def main():
@@ -261,36 +278,41 @@ def main():
         local_checkpoints = (OUTPUT_DIR / "last_epoch.pt", OUTPUT_DIR / "last.pt")
         resume_from = next((path for path in local_checkpoints if path.is_file()), None)
     architecture = {"model_width": MODEL_WIDTH, "model_depth": MODEL_DEPTH,
-                    "neck_channels": NECK_CHANNELS, "strides": list(STRIDES), "num_classes": 1}
+                    "neck_channels": NECK_CHANNELS, "strides": list(STRIDES),
+                    "num_classes": 1, "reg_max": REG_MAX}
     if resume_from is not None:
         if not resume_from.is_file():
             raise FileNotFoundError(f"Resume checkpoint not found: {resume_from}")
         saved = torch.load(resume_from, map_location="cpu", weights_only=True)
         saved_settings = saved.get("settings", {})
-        for setting, value in architecture.items():
-            if setting in saved_settings and saved_settings[setting] != value:
-                raise ValueError(f"Checkpoint {setting} is {saved_settings[setting]}, but this run uses {value}")
-        model.load_state_dict(saved["model_state_dict"])
-        optimizer.load_state_dict(saved["optimizer_state_dict"])
-        for parameter_group in optimizer.param_groups:
-            parameter_group["lr"] = LEARNING_RATE
-            parameter_group["weight_decay"] = WEIGHT_DECAY
-        if "scaler_state_dict" in saved:
-            scaler.load_state_dict(saved["scaler_state_dict"])
-        start_epoch = int(saved["epoch"])
-        best_val_loss = float(saved.get("best_val_loss", saved.get("validation_loss", float("inf"))))
-        history_rows = list(saved.get("history", []))
-        if not history_rows:
-            previous_history = resume_from.parent / history_path.name
-            if previous_history.is_file():
-                with previous_history.open("r", newline="", encoding="utf-8") as old_file:
-                    for row in csv.DictReader(old_file):
-                        history_rows.append((
-                            row["epoch"], row["train_loss"], row["train_confidence"], row["train_box"],
-                            row["validation_loss"], row.get("validation_confidence", ""),
-                            row.get("validation_box", ""), row["train_positive_assignments"],
-                        ))
-        print(f"Resuming from {resume_from} (completed epoch {start_epoch})", flush=True)
+        if saved.get("loss_version") != LOSS_VERSION:
+            warm_start_compatible_weights(model, saved)
+        else:
+            for setting, value in architecture.items():
+                if setting in saved_settings and saved_settings[setting] != value:
+                    raise ValueError(f"Checkpoint {setting} is {saved_settings[setting]}, but this run uses {value}")
+            model.load_state_dict(saved["model_state_dict"])
+            optimizer.load_state_dict(saved["optimizer_state_dict"])
+            for parameter_group in optimizer.param_groups:
+                parameter_group["lr"] = LEARNING_RATE
+                parameter_group["weight_decay"] = WEIGHT_DECAY
+            if "scaler_state_dict" in saved:
+                scaler.load_state_dict(saved["scaler_state_dict"])
+            start_epoch = int(saved["epoch"])
+            best_val_loss = float(saved.get("best_val_loss", saved.get("validation_loss", float("inf"))))
+            history_rows = list(saved.get("history", []))
+            if not history_rows:
+                previous_history = resume_from.parent / history_path.name
+                if previous_history.is_file():
+                    with previous_history.open("r", newline="", encoding="utf-8") as old_file:
+                        for row in csv.DictReader(old_file):
+                            history_rows.append((
+                                row["epoch"], row["train_loss"], row.get("train_class", ""),
+                             row["train_box"], row.get("train_distance", ""), row["validation_loss"],
+                                row.get("validation_class", ""), row["validation_box"],
+                             row.get("validation_distance", ""), row["train_positive_assignments"],
+                            ))
+            print(f"Resuming from {resume_from} (completed epoch {start_epoch})", flush=True)
 
     started = time.time()
     epoch = start_epoch
@@ -327,8 +349,8 @@ def main():
         history_rows.append((epoch + 1, *train_losses, *validation_losses, positive_count))
         with history_path.open("w", newline="", encoding="utf-8") as history_file:
             writer = csv.writer(history_file)
-            writer.writerow(("epoch", "train_loss", "train_confidence", "train_box",
-                             "validation_loss", "validation_confidence", "validation_box",
+            writer.writerow(("epoch", "train_loss", "train_class", "train_box", "train_distance",
+                             "validation_loss", "validation_class", "validation_box", "validation_distance",
                              "train_positive_assignments"))
             writer.writerows(history_rows)
 
@@ -343,7 +365,8 @@ def main():
             "validation_loss": validation_losses[0],
             "best_val_loss": best_val_loss,
             "history": history_rows,
-            "settings": {"max_pixels": MAX_PIXELS, **architecture},
+            "loss_version": LOSS_VERSION,
+            "settings": {"max_pixels": MAX_PIXELS, "loss_version": LOSS_VERSION, **architecture},
         }
         save_checkpoint(OUTPUT_DIR / "last_epoch.pt", checkpoint)
         if is_best:
@@ -351,9 +374,9 @@ def main():
         epoch_seconds = time.perf_counter() - epoch_started
         print(f"Completed epoch {epoch_label} in {epoch_seconds:.1f}s", flush=True)
         print(f"  Train loss: {train_losses[0]:.4f} "
-              f"(confidence {train_losses[1]:.4f}, boxes {train_losses[2]:.4f})", flush=True)
+              f"(class {train_losses[1]:.4f}, CIoU box {train_losses[2]:.4f}, normalized L1 {train_losses[3]:.4f})", flush=True)
         print(f"  Val loss:   {validation_losses[0]:.4f} "
-              f"(confidence {validation_losses[1]:.4f}, boxes {validation_losses[2]:.4f})", flush=True)
+              f"(class {validation_losses[1]:.4f}, CIoU box {validation_losses[2]:.4f}, normalized L1 {validation_losses[3]:.4f})", flush=True)
         print(f"  Ground-truth boxes assigned: {positive_count:,}; best val loss: {best_val_loss:.4f}", flush=True)
         print(f"  Checkpoints: {OUTPUT_DIR / 'last_epoch.pt'} and {OUTPUT_DIR / 'best.pt'}", flush=True)
         last_epoch_seconds = epoch_seconds

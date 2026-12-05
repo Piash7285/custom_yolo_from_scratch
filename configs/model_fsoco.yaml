@@ -5,6 +5,9 @@ num_classes: 1
 width_multiplier: 0.5
 depth: 1
 neck_channels: 64
-prediction_values: [center_x_offset, center_y_offset, log_width, log_height, cone_confidence]
+reg_max: 1
+prediction_values: [left_distance, top_distance, right_distance, bottom_distance, cone_class_logit]
 strides: [4, 8, 16]
 input_alignment: 32
+assignment: task_aligned_top_8_stal_minimum_gt_side_8px
+loss: [CIoU, BCE_classification, normalized_L1_box_distance]

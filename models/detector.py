@@ -60,14 +60,14 @@ class FSOCOConeDetector(nn.Module):
         width_multiplier: float = 0.5,
         depth: int = 1,
         neck_channels: int = 64,
-        reg_max: int = 16,
+        reg_max: int = 1,
     ) -> None:
         super().__init__()
         self.num_classes = 1
         self.reg_max = reg_max
         self.backbone = FineScaleBackbone(width_multiplier=width_multiplier, depth=depth)
         self.neck = FeaturePyramid(self.backbone.out_channels, channels=neck_channels)
-        self.head = FSOCOTrainingHead(neck_channels)
+        self.head = FSOCOTrainingHead(neck_channels, num_classes=1, reg_max=reg_max)
 
     @property
     def output_channels(self) -> int:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import nn
 
@@ -34,16 +36,31 @@ class DetectionHead(nn.Module):
 
 
 class FSOCOTrainingHead(nn.Module):
-    """Predict center offsets, box size, and cone confidence at three scales."""
+    """One-class direct-distance head used with the DFL-free YOLO26-style loss."""
 
-    output_channels = 5
-
-    def __init__(self, channels: int) -> None:
+    def __init__(self, channels: int, num_classes: int = 1, reg_max: int = 1) -> None:
         super().__init__()
+        self.num_classes = num_classes
+        self.reg_max = reg_max
+        # YOLO26 uses reg_max=1: four direct l/t/r/b distances and class logits.
+        self.output_channels = 4 + num_classes
         self.stems = nn.ModuleList(ConvBNAct(channels, channels) for _ in range(3))
-        self.predictors = nn.ModuleList(nn.Conv2d(channels, self.output_channels, 1) for _ in range(3))
-        for predictor in self.predictors:
-            nn.init.constant_(predictor.bias[4], -4.5)
+        self.box_predictors = nn.ModuleList(nn.Conv2d(channels, 4, 1) for _ in range(3))
+        self.class_predictors = nn.ModuleList(
+            nn.Conv2d(channels, num_classes, 1) for _ in range(3)
+        )
+        # Sparse-object prior, following the usual YOLO detector bias setup.
+        for stride, predictor in zip((4, 8, 16), self.class_predictors):
+            prior = math.log(5.0 / num_classes / (640 / stride) ** 2)
+            nn.init.constant_(predictor.bias, prior)
+        for predictor in self.box_predictors:
+            nn.init.constant_(predictor.bias, 1.0)
 
     def forward(self, features: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, ...]:
-        return tuple(predictor(stem(feature)) for stem, predictor, feature in zip(self.stems, self.predictors, features))
+        outputs = []
+        for stem, box_predictor, class_predictor, feature in zip(
+            self.stems, self.box_predictors, self.class_predictors, features
+        ):
+            hidden = stem(feature)
+            outputs.append(torch.cat((box_predictor(hidden), class_predictor(hidden)), dim=1))
+        return tuple(outputs)

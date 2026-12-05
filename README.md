@@ -20,9 +20,13 @@ tests/              CPU/GPU unit tests for the model and data path
 
 The generic Nano head emits `4 × reg_max` box-distribution logits followed by
 one class logit per category (144 channels with the 80-class defaults). The
-FSOCO head uses five values at each location: center x/y offsets, log
-width/height, and cone confidence. Its training targets and loss live in
-`models/fsoco_loss.py`.
+FSOCO head predicts direct left/top/right/bottom distances plus a cone-class
+logit at each location. It uses `reg_max=1`, so the box head is DFL-free like
+YOLO26. Its loss uses task-aligned matching, small-target-aware candidate
+assignment, class BCE, CIoU box regression, and normalized L1 distance loss,
+implemented in this repository without importing Ultralytics. This adapts the
+YOLO26 detection-loss ideas to our custom one-class, stride-4/8/16 model; it is
+not a full YOLO26 clone with its dual-head progressive-loss training recipe.
 
 The FSOCO model defaults are in `configs/model_fsoco.yaml` and match the
 `FSOCOConeDetector` constructor. YAML files currently document settings; Python
@@ -96,7 +100,7 @@ chunks.
 
 Each completed epoch saves `last_epoch.pt` (model, optimizer, AMP scaler, and history)
 and updates `best.pt`. To continue training, set `FSOCO_RESUME_FROM` to a
-`last.pt` checkpoint before launching the script. `EPOCHS` is the number of
+`last_epoch.pt` checkpoint before launching the script. `EPOCHS` is the number of
 additional epochs for that launch. A fresh local run does not resume unless
 you explicitly set that variable.
 
