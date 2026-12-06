@@ -50,22 +50,30 @@ def load_model():
         )
     settings = checkpoint.get("settings", {})
     reg_max = settings.get("reg_max", REG_MAX)
+    stem_weight = checkpoint["model_state_dict"].get("backbone.stem.conv.weight")
+    input_channels = int(settings.get(
+        "input_channels", stem_weight.shape[1] if stem_weight is not None else 3
+    ))
+    conv_style = settings.get("conv_style", "standard")
     model = FSOCOConeDetector(
         width_multiplier=settings.get("model_width", 0.5),
         depth=settings.get("model_depth", 1),
         neck_channels=settings.get("neck_channels", 64),
         reg_max=reg_max,
+        input_channels=input_channels,
+        conv_style=conv_style,
     )
     model.load_state_dict(checkpoint["model_state_dict"])
     model.to(device).eval()
-    print(f"Loaded {MODEL_PATH} on {device}")
+    print(f"Loaded {MODEL_PATH} on {device} ({'grayscale' if input_channels == 1 else 'RGB'}, "
+          f"{conv_style} convolutions)")
     if "epoch" in checkpoint:
         print(f"Checkpoint epoch: {checkpoint['epoch']}")
     max_pixels = MAX_PIXELS or settings.get("max_pixels", 262_144)
-    return model, device, max_pixels
+    return model, device, max_pixels, input_channels
 
 
-def prepare_image(image: Image.Image, max_pixels: int):
+def prepare_image(image: Image.Image, max_pixels: int, input_channels: int = 3):
     original_width, original_height = image.size
     scale = min(1.0, math.sqrt(max_pixels / (original_width * original_height)))
     resized_width = max(1, round(original_width * scale))
@@ -73,13 +81,18 @@ def prepare_image(image: Image.Image, max_pixels: int):
     input_width = math.ceil(resized_width / 32) * 32
     input_height = math.ceil(resized_height / 32) * 32
 
-    resized = image.convert("RGB").resize(
+    mode = "L" if input_channels == 1 else "RGB"
+    resized = image.convert(mode).resize(
         (resized_width, resized_height), Image.Resampling.BILINEAR
     )
-    canvas = Image.new("RGB", (input_width, input_height), (114, 114, 114))
+    fill = 114 if input_channels == 1 else (114, 114, 114)
+    canvas = Image.new(mode, (input_width, input_height), fill)
     canvas.paste(resized, (0, 0))
     tensor = torch.frombuffer(bytearray(canvas.tobytes()), dtype=torch.uint8)
-    tensor = tensor.view(input_height, input_width, 3).permute(2, 0, 1).float().div_(255.0)
+    if input_channels == 1:
+        tensor = tensor.view(input_height, input_width).unsqueeze(0).float().div_(255.0)
+    else:
+        tensor = tensor.view(input_height, input_width, 3).permute(2, 0, 1).float().div_(255.0)
     return tensor.unsqueeze(0), scale
 
 
@@ -116,10 +129,10 @@ def decode_predictions(outputs, scale: float):
     return selected
 
 
-def predict_image(model, device, image_path: Path, max_pixels: int):
+def predict_image(model, device, image_path: Path, max_pixels: int, input_channels: int):
     with Image.open(image_path) as source:
         image = source.convert("RGB")
-    tensor, scale = prepare_image(image, max_pixels)
+    tensor, scale = prepare_image(image, max_pixels, input_channels)
     with torch.inference_mode():
         outputs = model(tensor.to(device))
     detections = decode_predictions(outputs, scale)
@@ -141,7 +154,7 @@ def predict_image(model, device, image_path: Path, max_pixels: int):
 
 
 def main():
-    model, device, max_pixels = load_model()
+    model, device, max_pixels, input_channels = load_model()
     if MODE == "file":
         if not IMAGE_PATH.is_file():
             raise FileNotFoundError(f"Image file not found: {IMAGE_PATH}")
@@ -159,7 +172,7 @@ def main():
         raise ValueError('MODE must be either "file" or "folder"')
 
     for image_path in image_paths:
-        predict_image(model, device, image_path, max_pixels)
+        predict_image(model, device, image_path, max_pixels, input_channels)
 
 
 if __name__ == "__main__":

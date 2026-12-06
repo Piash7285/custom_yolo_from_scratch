@@ -61,21 +61,28 @@ class FSOCOConeDetector(nn.Module):
         depth: int = 1,
         neck_channels: int = 64,
         reg_max: int = 1,
+        input_channels: int = 3,
+        conv_style: str = "standard",
     ) -> None:
         super().__init__()
         self.num_classes = 1
         self.reg_max = reg_max
-        self.backbone = FineScaleBackbone(width_multiplier=width_multiplier, depth=depth)
-        self.neck = FeaturePyramid(self.backbone.out_channels, channels=neck_channels)
-        self.head = FSOCOTrainingHead(neck_channels, num_classes=1, reg_max=reg_max)
+        self.input_channels = input_channels
+        self.conv_style = conv_style
+        self.backbone = FineScaleBackbone(
+            width_multiplier=width_multiplier, depth=depth,
+            input_channels=input_channels, conv_style=conv_style,
+        )
+        self.neck = FeaturePyramid(self.backbone.out_channels, channels=neck_channels, conv_style=conv_style)
+        self.head = FSOCOTrainingHead(neck_channels, num_classes=1, reg_max=reg_max, conv_style=conv_style)
 
     @property
     def output_channels(self) -> int:
         return self.head.output_channels
 
     def forward(self, images: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        if images.ndim != 4 or images.shape[1] != 3:
-            raise ValueError("images must have shape [batch, 3, height, width]")
+        if images.ndim != 4 or images.shape[1] != self.input_channels:
+            raise ValueError(f"images must have shape [batch, {self.input_channels}, height, width]")
         if images.shape[-2] % 32 or images.shape[-1] % 32:
             raise ValueError("image height and width must be divisible by 32")
         return self.head(self.neck(self.backbone(images)))

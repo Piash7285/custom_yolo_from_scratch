@@ -6,24 +6,25 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .blocks import ConvBNAct
+from .blocks import make_conv
 
 
 class FeaturePyramid(nn.Module):
     """Fuse backbone features from coarse to fine, then fine to coarse."""
 
-    def __init__(self, in_channels: tuple[int, int, int], channels: int = 128) -> None:
+    def __init__(self, in_channels: tuple[int, int, int], channels: int = 128,
+                 conv_style: str = "standard") -> None:
         super().__init__()
         c3, c4, c5 = in_channels
-        self.reduce5 = ConvBNAct(c5, channels, kernel_size=1)
-        self.reduce4 = ConvBNAct(c4, channels, kernel_size=1)
-        self.reduce3 = ConvBNAct(c3, channels, kernel_size=1)
-        self.fuse4 = ConvBNAct(channels * 2, channels)
-        self.fuse3 = ConvBNAct(channels * 2, channels)
-        self.down3 = ConvBNAct(channels, channels, stride=2)
-        self.pan4 = ConvBNAct(channels * 2, channels)
-        self.down4 = ConvBNAct(channels, channels, stride=2)
-        self.pan5 = ConvBNAct(channels * 2, channels)
+        self.reduce5 = make_conv(c5, channels, kernel_size=1, style=conv_style)
+        self.reduce4 = make_conv(c4, channels, kernel_size=1, style=conv_style)
+        self.reduce3 = make_conv(c3, channels, kernel_size=1, style=conv_style)
+        self.fuse4 = make_conv(channels * 2, channels, style=conv_style)
+        self.fuse3 = make_conv(channels * 2, channels, style=conv_style)
+        self.down3 = make_conv(channels, channels, stride=2, style=conv_style)
+        self.pan4 = make_conv(channels * 2, channels, style=conv_style)
+        self.down4 = make_conv(channels, channels, stride=2, style=conv_style)
+        self.pan5 = make_conv(channels * 2, channels, style=conv_style)
 
     def forward(
         self, features: tuple[torch.Tensor, torch.Tensor, torch.Tensor]

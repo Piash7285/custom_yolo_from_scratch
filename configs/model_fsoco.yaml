@@ -5,6 +5,7 @@ num_classes: 1
 width_multiplier: 0.5
 depth: 1
 neck_channels: 64
+conv_style: standard
 reg_max: 1
 prediction_values: [left_distance, top_distance, right_distance, bottom_distance, cone_class_logit]
 strides: [4, 8, 16]

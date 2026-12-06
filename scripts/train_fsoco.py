@@ -19,6 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import torch
+import yaml
 from PIL import Image, ImageDraw
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -39,6 +40,8 @@ from models.fsoco_loss import (
 
 # Local defaults; the Kaggle notebook can override these through environment variables.
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+MODEL_CONFIG_PATH = Path(os.environ.get("FSOCO_MODEL_CONFIG", PROJECT_ROOT / "configs" / "model_fsoco.yaml"))
+MODEL_CONFIG = yaml.safe_load(MODEL_CONFIG_PATH.read_text(encoding="utf-8"))
 DATASET_ROOT = Path(os.environ.get("FSOCO_DATASET_ROOT", PROJECT_ROOT / "fsoco_bounding_boxes_train"))
 SPLIT_FILE = Path(os.environ.get("FSOCO_SPLIT_FILE", PROJECT_ROOT / "configs" / "fsoco_split.json"))
 OUTPUT_DIR = Path(os.environ.get("FSOCO_OUTPUT_DIR", PROJECT_ROOT / "outputs" / "fsoco_training_poc"))
@@ -74,9 +77,11 @@ WEIGHT_DECAY = float(os.environ.get("FSOCO_WEIGHT_DECAY", "0.0005"))
 RANDOM_SEED = int(os.environ.get("FSOCO_RANDOM_SEED", "42"))
 NUM_WORKERS = int(os.environ.get("FSOCO_NUM_WORKERS", "0"))
 PREVIEW_COUNT = int(os.environ.get("FSOCO_PREVIEW_COUNT", "6"))
-MODEL_WIDTH = float(os.environ.get("FSOCO_MODEL_WIDTH", "0.5"))
-MODEL_DEPTH = int(os.environ.get("FSOCO_MODEL_DEPTH", "1"))
-NECK_CHANNELS = int(os.environ.get("FSOCO_NECK_CHANNELS", "64"))
+MODEL_WIDTH = float(os.environ.get("FSOCO_MODEL_WIDTH", str(MODEL_CONFIG.get("width_multiplier", 0.5))))
+MODEL_DEPTH = int(os.environ.get("FSOCO_MODEL_DEPTH", str(MODEL_CONFIG.get("depth", 1))))
+NECK_CHANNELS = int(os.environ.get("FSOCO_NECK_CHANNELS", str(MODEL_CONFIG.get("neck_channels", 64))))
+INPUT_CHANNELS = int(os.environ.get("FSOCO_INPUT_CHANNELS", str(MODEL_CONFIG.get("input_channels", 3))))
+CONV_STYLE = os.environ.get("FSOCO_CONV_STYLE", str(MODEL_CONFIG.get("conv_style", "standard")))
 
 
 def choose_diverse_records(data: FSOCOData, indexes, limit: int | None, seed: int):
@@ -234,6 +239,35 @@ def main():
     print("Reading annotations and building team split...", flush=True)
 
     split_config = json.loads(SPLIT_FILE.read_text(encoding="utf-8"))
+    requested_test_teams = os.environ.get("FSOCO_TEST_TEAMS")
+    if requested_test_teams is not None:
+        requested_test_teams = json.loads(requested_test_teams)
+        if (not isinstance(requested_test_teams, list)
+                or not requested_test_teams
+                or not all(isinstance(team, str) for team in requested_test_teams)):
+            raise ValueError("FSOCO_TEST_TEAMS must be a non-empty JSON list of team names")
+        if len(set(requested_test_teams)) != len(requested_test_teams):
+            raise ValueError("FSOCO_TEST_TEAMS contains duplicate team names")
+        available_team_dirs = {
+            path.name for path in DATASET_ROOT.iterdir()
+            if path.is_dir() and (path / "img").is_dir() and (path / "ann").is_dir()
+        }
+        validation_teams = set(split_config["validation_teams"])
+        test_teams = set(requested_test_teams)
+        overlap = validation_teams & test_teams
+        if overlap:
+            raise ValueError(f"Test teams overlap the fixed validation split: {sorted(overlap)}")
+        unknown = test_teams - available_team_dirs
+        if unknown:
+            raise ValueError(f"Unknown test teams: {sorted(unknown)}")
+        split_config["test_teams"] = sorted(test_teams)
+        split_config["train_teams"] = sorted(available_team_dirs - validation_teams - test_teams)
+        if not split_config["train_teams"]:
+            raise ValueError("The selected test teams leave no teams for training")
+        print("Team split override:", flush=True)
+        print(f"  train: {', '.join(split_config['train_teams'])}", flush=True)
+        print(f"  validation: {', '.join(sorted(validation_teams))}", flush=True)
+        print(f"  test: {', '.join(split_config['test_teams'])}", flush=True)
     if MAX_TRAIN_IMAGES is None or MAX_VALIDATION_IMAGES is None:
         images_per_team = None
     else:
@@ -251,8 +285,10 @@ def main():
 
     train_indices = choose_diverse_records(data, split["train"], MAX_TRAIN_IMAGES, RANDOM_SEED)
     val_indices = choose_diverse_records(data, split["validation"], MAX_VALIDATION_IMAGES, RANDOM_SEED + 1)
-    train_data = FSOCOTrainDataset(data, train_indices, max_pixels=MAX_PIXELS, stride=32)
-    val_data = FSOCOTrainDataset(data, val_indices, max_pixels=MAX_PIXELS, stride=32)
+    train_data = FSOCOTrainDataset(data, train_indices, max_pixels=MAX_PIXELS, stride=32,
+                                   input_channels=INPUT_CHANNELS)
+    val_data = FSOCOTrainDataset(data, val_indices, max_pixels=MAX_PIXELS, stride=32,
+                                 input_channels=INPUT_CHANNELS)
     batch_sampler = FSOCOBatchSampler(train_data, BATCH_SIZE, seed=RANDOM_SEED)
     val_batch_sampler = FSOCOBatchSampler(val_data, BATCH_SIZE, seed=RANDOM_SEED + 99)
     train_loader = DataLoader(train_data, batch_sampler=batch_sampler, num_workers=NUM_WORKERS,
@@ -266,7 +302,8 @@ def main():
     print(f"Run: {EPOCHS} additional epochs; batch size {BATCH_SIZE}; "
           f"max {MAX_PIXELS:,} pixels per image; learning rate {LEARNING_RATE:g}", flush=True)
     model = FSOCOConeDetector(width_multiplier=MODEL_WIDTH, depth=MODEL_DEPTH,
-                              neck_channels=NECK_CHANNELS).to(device)
+                              neck_channels=NECK_CHANNELS, input_channels=INPUT_CHANNELS,
+                              conv_style=CONV_STYLE).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     history_path = OUTPUT_DIR / "loss_history.csv"
@@ -279,18 +316,39 @@ def main():
         resume_from = next((path for path in local_checkpoints if path.is_file()), None)
     architecture = {"model_width": MODEL_WIDTH, "model_depth": MODEL_DEPTH,
                     "neck_channels": NECK_CHANNELS, "strides": list(STRIDES),
-                    "num_classes": 1, "reg_max": REG_MAX}
+                    "num_classes": 1, "reg_max": REG_MAX,
+                    "input_channels": INPUT_CHANNELS, "conv_style": CONV_STYLE}
+    team_split = {"train_teams": sorted({data.records[index].team for index in split["train"]}),
+                  "validation_teams": sorted({data.records[index].team for index in split["validation"]}),
+                  "test_teams": sorted({data.records[index].team for index in split["test"]})}
     if resume_from is not None:
         if not resume_from.is_file():
             raise FileNotFoundError(f"Resume checkpoint not found: {resume_from}")
         saved = torch.load(resume_from, map_location="cpu", weights_only=True)
         saved_settings = saved.get("settings", {})
+        saved_stem = saved.get("model_state_dict", {}).get("backbone.stem.conv.weight")
+        saved_input_channels = saved_settings.get(
+            "input_channels", int(saved_stem.shape[1]) if saved_stem is not None else 3
+        )
+        if int(saved_input_channels) != INPUT_CHANNELS:
+            raise ValueError(
+                f"Checkpoint expects {saved_input_channels} input channel(s), but this run uses "
+                f"{INPUT_CHANNELS}. Start grayscale from scratch or choose a matching checkpoint."
+            )
+        if saved_settings.get("conv_style", "standard") != CONV_STYLE:
+            raise ValueError(
+                f"Checkpoint convolution style is {saved_settings.get('conv_style', 'standard')!r}, "
+                f"but this run uses {CONV_STYLE!r}. Choose a matching checkpoint."
+            )
         if saved.get("loss_version") != LOSS_VERSION:
             warm_start_compatible_weights(model, saved)
         else:
             for setting, value in architecture.items():
                 if setting in saved_settings and saved_settings[setting] != value:
                     raise ValueError(f"Checkpoint {setting} is {saved_settings[setting]}, but this run uses {value}")
+            for setting, value in team_split.items():
+                if setting in saved_settings and saved_settings[setting] != value:
+                    raise ValueError(f"Checkpoint {setting} differs from this run; use a fresh output folder to change teams")
             model.load_state_dict(saved["model_state_dict"])
             optimizer.load_state_dict(saved["optimizer_state_dict"])
             for parameter_group in optimizer.param_groups:
@@ -366,7 +424,8 @@ def main():
             "best_val_loss": best_val_loss,
             "history": history_rows,
             "loss_version": LOSS_VERSION,
-            "settings": {"max_pixels": MAX_PIXELS, "loss_version": LOSS_VERSION, **architecture},
+            "settings": {"max_pixels": MAX_PIXELS, "loss_version": LOSS_VERSION,
+                         "model_config": str(MODEL_CONFIG_PATH), **architecture, **team_split},
         }
         save_checkpoint(OUTPUT_DIR / "last_epoch.pt", checkpoint)
         if is_best:

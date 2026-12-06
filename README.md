@@ -29,8 +29,8 @@ YOLO26 detection-loss ideas to our custom one-class, stride-4/8/16 model; it is
 not a full YOLO26 clone with its dual-head progressive-loss training recipe.
 
 The FSOCO model defaults are in `configs/model_fsoco.yaml` and match the
-`FSOCOConeDetector` constructor. YAML files currently document settings; Python
-does not load them automatically.
+`FSOCOConeDetector` constructor. The training script loads this configuration;
+environment variables override its values for notebook runs.
 
 ## FSOCO data path
 
@@ -120,6 +120,20 @@ Notebook Version can preserve the outputs. Attach that Notebook Output to the
 next run; the notebook finds `last_epoch.pt` and resumes. Kaggle's attached
 inputs are read-only, so checkpoints are saved under `/kaggle/working` and
 preserved through completed Notebook Versions.
+
+## Grayscale experiment
+
+The grayscale branch has a separate profile at
+`configs/model_fsoco_grayscale.yaml` and a separate Kaggle notebook at
+`kaggle_train_fsoco_grayscale.ipynb`. It uses one-channel input and begins with
+the standard convolution blocks so its results can be compared with the RGB
+model. The assignment and loss are unchanged. An optional
+`depthwise_separable` convolution style is available for a later architecture
+comparison; set `CONV_STYLE = "depthwise_separable"` in the notebook to use it.
+Edit `TEST_TEAMS` there to choose held-out teams. The six validation teams
+remain fixed, and the remaining teams are used for training. If you change the
+test list after a run, change `OUTPUT_DIR` to a new folder so it starts from
+scratch instead of resuming a checkpoint trained with a different split.
 
 ## Dataset direction
 

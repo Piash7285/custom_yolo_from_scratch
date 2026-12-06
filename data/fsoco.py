@@ -165,10 +165,14 @@ class FSOCOData:
 class FSOCOTrainDataset(Dataset[dict[str, Any]]):
     """Images, transformed boxes, one-class labels, and retained source labels."""
 
-    def __init__(self, data: FSOCOData, record_indices=None, *, max_pixels: int = 1_000_000, stride: int = 32):
+    def __init__(self, data: FSOCOData, record_indices=None, *, max_pixels: int = 1_000_000,
+                 stride: int = 32, input_channels: int = 3):
         self.data = data
         self.indices = tuple(range(len(data.records))) if record_indices is None else tuple(record_indices)
         self.max_pixels, self.stride = max_pixels, stride
+        if input_channels not in (1, 3):
+            raise ValueError("input_channels must be 1 (grayscale) or 3 (RGB)")
+        self.input_channels = input_channels
 
     def __len__(self):
         return len(self.indices)
@@ -192,11 +196,16 @@ class FSOCOTrainDataset(Dataset[dict[str, Any]]):
                     f"Image/annotation dimensions differ for {record.image_path}: "
                     f"{image.size} vs {(record.width, record.height)}"
                 )
-            image = image.convert("RGB").resize((resized_w, resized_h), Image.Resampling.BILINEAR)
-            canvas = Image.new("RGB", (out_w, out_h), (114, 114, 114))
+            mode = "L" if self.input_channels == 1 else "RGB"
+            image = image.convert(mode).resize((resized_w, resized_h), Image.Resampling.BILINEAR)
+            fill = 114 if self.input_channels == 1 else (114, 114, 114)
+            canvas = Image.new(mode, (out_w, out_h), fill)
             canvas.paste(image, (0, 0))
             pixels = torch.frombuffer(bytearray(canvas.tobytes()), dtype=torch.uint8)
-            pixels = pixels.view(out_h, out_w, 3).permute(2, 0, 1).float().div_(255.0)
+            if self.input_channels == 1:
+                pixels = pixels.view(out_h, out_w).unsqueeze(0).float().div_(255.0)
+            else:
+                pixels = pixels.view(out_h, out_w, 3).permute(2, 0, 1).float().div_(255.0)
         boxes = torch.tensor(boxes_data, dtype=torch.float32).reshape(-1, 4)
         if boxes.numel():
             boxes *= scale

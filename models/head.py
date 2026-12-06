@@ -7,7 +7,7 @@ import math
 import torch
 from torch import nn
 
-from .blocks import ConvBNAct
+from .blocks import ConvBNAct, make_conv
 
 
 class DetectionHead(nn.Module):
@@ -38,13 +38,14 @@ class DetectionHead(nn.Module):
 class FSOCOTrainingHead(nn.Module):
     """One-class direct-distance head used with the DFL-free YOLO26-style loss."""
 
-    def __init__(self, channels: int, num_classes: int = 1, reg_max: int = 1) -> None:
+    def __init__(self, channels: int, num_classes: int = 1, reg_max: int = 1,
+                 conv_style: str = "standard") -> None:
         super().__init__()
         self.num_classes = num_classes
         self.reg_max = reg_max
         # YOLO26 uses reg_max=1: four direct l/t/r/b distances and class logits.
         self.output_channels = 4 + num_classes
-        self.stems = nn.ModuleList(ConvBNAct(channels, channels) for _ in range(3))
+        self.stems = nn.ModuleList(make_conv(channels, channels, style=conv_style) for _ in range(3))
         self.box_predictors = nn.ModuleList(nn.Conv2d(channels, 4, 1) for _ in range(3))
         self.class_predictors = nn.ModuleList(
             nn.Conv2d(channels, num_classes, 1) for _ in range(3)

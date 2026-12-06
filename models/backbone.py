@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from .blocks import ConvBNAct, ResidualBlock
+from .blocks import ConvBNAct, ResidualBlock, make_conv
 
 
 def scaled_channels(channels: int, width_multiplier: float) -> int:
@@ -50,7 +50,8 @@ class Backbone(nn.Module):
 class FineScaleBackbone(nn.Module):
     """Compact backbone returning stride 4, 8, and 16 features for FSOCO."""
 
-    def __init__(self, width_multiplier: float = 0.5, depth: int = 1) -> None:
+    def __init__(self, width_multiplier: float = 0.5, depth: int = 1,
+                 input_channels: int = 3, conv_style: str = "standard") -> None:
         super().__init__()
         if depth < 1:
             raise ValueError("depth must be at least 1")
@@ -58,11 +59,19 @@ class FineScaleBackbone(nn.Module):
         c64 = scaled_channels(64, width_multiplier)
         c128 = scaled_channels(128, width_multiplier)
         c256 = scaled_channels(256, width_multiplier)
-        self.stem = ConvBNAct(3, c32, stride=2)
-        self.stage2 = Backbone._make_stage(c32, c64, depth)  # stride 4
-        self.stage3 = Backbone._make_stage(c64, c128, depth)  # stride 8
-        self.stage4 = Backbone._make_stage(c128, c256, depth)  # stride 16
+        if input_channels < 1:
+            raise ValueError("input_channels must be positive")
+        self.stem = make_conv(input_channels, c32, stride=2, style=conv_style)
+        self.stage2 = self._make_stage(c32, c64, depth, conv_style)  # stride 4
+        self.stage3 = self._make_stage(c64, c128, depth, conv_style)  # stride 8
+        self.stage4 = self._make_stage(c128, c256, depth, conv_style)  # stride 16
         self.out_channels = (c64, c128, c256)
+
+    @staticmethod
+    def _make_stage(in_channels: int, out_channels: int, depth: int, conv_style: str) -> nn.Sequential:
+        layers: list[nn.Module] = [make_conv(in_channels, out_channels, stride=2, style=conv_style)]
+        layers.extend(ResidualBlock(out_channels, out_channels, conv_style) for _ in range(depth))
+        return nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x = self.stem(x)
