@@ -77,6 +77,8 @@ WEIGHT_DECAY = float(os.environ.get("FSOCO_WEIGHT_DECAY", "0.0005"))
 RANDOM_SEED = int(os.environ.get("FSOCO_RANDOM_SEED", "42"))
 NUM_WORKERS = int(os.environ.get("FSOCO_NUM_WORKERS", "0"))
 PREVIEW_COUNT = int(os.environ.get("FSOCO_PREVIEW_COUNT", "6"))
+VALIDATION_SCORE_THRESHOLD = float(os.environ.get("FSOCO_VAL_SCORE_THRESHOLD", "0.25"))
+VALIDATION_IOU_THRESHOLD = float(os.environ.get("FSOCO_VAL_IOU_THRESHOLD", "0.50"))
 MODEL_WIDTH = float(os.environ.get("FSOCO_MODEL_WIDTH", str(MODEL_CONFIG.get("width_multiplier", 0.5))))
 MODEL_DEPTH = int(os.environ.get("FSOCO_MODEL_DEPTH", str(MODEL_CONFIG.get("depth", 1))))
 NECK_CHANNELS = int(os.environ.get("FSOCO_NECK_CHANNELS", str(MODEL_CONFIG.get("neck_channels", 64))))
@@ -107,7 +109,19 @@ def choose_diverse_records(data: FSOCOData, indexes, limit: int | None, seed: in
     return tuple(chosen)
 
 
-def decode_predictions(outputs, image_index: int, score_threshold: float = 0.10):
+def box_iou(box_a, box_b) -> float:
+    x1, y1 = max(box_a[0], box_b[0]), max(box_a[1], box_b[1])
+    x2, y2 = min(box_a[2], box_b[2]), min(box_a[3], box_b[3])
+    intersection = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    area_a = max(0.0, box_a[2] - box_a[0]) * max(0.0, box_a[3] - box_a[1])
+    area_b = max(0.0, box_b[2] - box_b[0]) * max(0.0, box_b[3] - box_b[1])
+    return intersection / max(area_a + area_b - intersection, 1e-6)
+
+
+def decode_predictions(
+    outputs, image_index: int, score_threshold: float = 0.10,
+    nms_iou_threshold: float = 0.50, max_detections: int = 20,
+):
     """Decode direct-distance boxes and apply class-agnostic NMS for previewing."""
     box_distances, class_logits = flatten_predictions(outputs)
     anchors, stride_tensor = make_anchors(outputs, STRIDES)
@@ -119,20 +133,33 @@ def decode_predictions(outputs, image_index: int, score_threshold: float = 0.10)
     candidates = [(float(score), box.tolist()) for score, box in zip(scores.cpu(), boxes[indexes].cpu())]
     candidates.sort(key=lambda item: item[0], reverse=True)
     selected = []
-    while candidates and len(selected) < 20:
+    while candidates and len(selected) < max_detections:
         score, box = candidates.pop(0)
         selected.append((score, box))
-        remaining = []
-        for other_score, other in candidates:
-            ix1, iy1 = max(box[0], other[0]), max(box[1], other[1])
-            ix2, iy2 = min(box[2], other[2]), min(box[3], other[3])
-            intersection = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-            area_a = max(0, box[2] - box[0]) * max(0, box[3] - box[1])
-            area_b = max(0, other[2] - other[0]) * max(0, other[3] - other[1])
-            if intersection / max(area_a + area_b - intersection, 1e-6) < 0.5:
-                remaining.append((other_score, other))
-        candidates = remaining
+        candidates = [
+            (other_score, other) for other_score, other in candidates
+            if box_iou(box, other) < nms_iou_threshold
+        ]
     return selected
+
+
+def count_detection_matches(predictions, ground_truth_boxes, iou_threshold: float):
+    """Count greedy one-to-one matches for a single-class image."""
+    matched_ground_truth = set()
+    true_positives = false_positives = 0
+    for _, prediction in predictions:
+        available = [
+            (index, box_iou(prediction, target))
+            for index, target in enumerate(ground_truth_boxes)
+            if index not in matched_ground_truth
+        ]
+        best_index, best_iou = max(available, key=lambda pair: pair[1], default=(-1, 0.0))
+        if best_iou >= iou_threshold:
+            matched_ground_truth.add(best_index)
+            true_positives += 1
+        else:
+            false_positives += 1
+    return true_positives, false_positives, len(ground_truth_boxes)
 
 
 def save_previews(model, dataset, device):
@@ -172,6 +199,7 @@ def run_epoch(model, loader, device, description, optimizer=None, scaler=None):
     model.train(training)
     loss_sums = torch.zeros(4, dtype=torch.float64)
     batch_count = positive_count = 0
+    true_positives = false_positives = ground_truth_count = 0
     progress = tqdm(loader, desc=description, unit="batch", leave=True, dynamic_ncols=True,
                     file=sys.stdout)
     for batch in progress:
@@ -188,19 +216,43 @@ def run_epoch(model, loader, device, description, optimizer=None, scaler=None):
                 scaler.scale(loss).backward()
                 scaler.step(optimizer)
                 scaler.update()
+            else:
+                for image_index, target_boxes in enumerate(batch["boxes"]):
+                    predictions = decode_predictions(
+                        outputs, image_index, score_threshold=VALIDATION_SCORE_THRESHOLD,
+                        nms_iou_threshold=VALIDATION_IOU_THRESHOLD, max_detections=20,
+                    )
+                    counts = count_detection_matches(
+                        predictions, target_boxes.tolist(), VALIDATION_IOU_THRESHOLD
+                    )
+                    true_positives += counts[0]
+                    false_positives += counts[1]
+                    ground_truth_count += counts[2]
         loss_sums += torch.tensor(
             [loss.item(), class_loss.item(), box_loss.item(), distance_loss.item()], dtype=torch.float64
         )
         batch_count += 1
         positive_count += positives
-        progress.set_postfix(
+        postfix = dict(
             avg_loss=f"{loss_sums[0].item() / batch_count:.3f}",
             batch_loss=f"{loss.item():.3f}", assigned=positive_count,
             cls=f"{class_loss.item():.3f}", box=f"{box_loss.item():.3f}", l1=f"{distance_loss.item():.3f}",
         )
+        if not training:
+            precision = true_positives / max(true_positives + false_positives, 1)
+            recall = true_positives / max(ground_truth_count, 1)
+            f1 = 2 * precision * recall / max(precision + recall, 1e-12)
+            postfix.update(p=f"{precision:.1%}", r=f"{recall:.1%}", f1=f"{f1:.1%}")
+        progress.set_postfix(postfix)
     if batch_count == 0:
         raise RuntimeError("The data loader produced no batches.")
-    return (loss_sums / batch_count).tolist(), positive_count
+    metrics = None
+    if not training:
+        precision = true_positives / max(true_positives + false_positives, 1)
+        recall = true_positives / max(ground_truth_count, 1)
+        f1 = 2 * precision * recall / max(precision + recall, 1e-12)
+        metrics = (precision, recall, f1)
+    return (loss_sums / batch_count).tolist(), positive_count, metrics
 
 
 def save_checkpoint(path: Path, checkpoint: dict):
@@ -318,6 +370,10 @@ def main():
                     "neck_channels": NECK_CHANNELS, "strides": list(STRIDES),
                     "num_classes": 1, "reg_max": REG_MAX,
                     "input_channels": INPUT_CHANNELS, "conv_style": CONV_STYLE}
+    evaluation_settings = {
+        "validation_score_threshold": VALIDATION_SCORE_THRESHOLD,
+        "validation_iou_threshold": VALIDATION_IOU_THRESHOLD,
+    }
     team_split = {"train_teams": sorted({data.records[index].team for index in split["train"]}),
                   "validation_teams": sorted({data.records[index].team for index in split["validation"]}),
                   "test_teams": sorted({data.records[index].team for index in split["test"]})}
@@ -349,6 +405,9 @@ def main():
             for setting, value in team_split.items():
                 if setting in saved_settings and saved_settings[setting] != value:
                     raise ValueError(f"Checkpoint {setting} differs from this run; use a fresh output folder to change teams")
+            for setting, value in evaluation_settings.items():
+                if setting in saved_settings and saved_settings[setting] != value:
+                    raise ValueError(f"Checkpoint {setting} differs from this run; use matching metric thresholds")
             model.load_state_dict(saved["model_state_dict"])
             optimizer.load_state_dict(saved["optimizer_state_dict"])
             for parameter_group in optimizer.param_groups:
@@ -358,7 +417,10 @@ def main():
                 scaler.load_state_dict(saved["scaler_state_dict"])
             start_epoch = int(saved["epoch"])
             best_val_loss = float(saved.get("best_val_loss", saved.get("validation_loss", float("inf"))))
-            history_rows = list(saved.get("history", []))
+            history_rows = [
+                tuple(row) + ("",) * max(0, 13 - len(row))
+                for row in saved.get("history", [])
+            ]
             if not history_rows:
                 previous_history = resume_from.parent / history_path.name
                 if previous_history.is_file():
@@ -368,7 +430,9 @@ def main():
                                 row["epoch"], row["train_loss"], row.get("train_class", ""),
                              row["train_box"], row.get("train_distance", ""), row["validation_loss"],
                                 row.get("validation_class", ""), row["validation_box"],
-                             row.get("validation_distance", ""), row["train_positive_assignments"],
+                                row.get("validation_distance", ""), row["train_positive_assignments"],
+                                row.get("validation_precision", ""), row.get("validation_recall", ""),
+                                row.get("validation_f1", ""),
                             ))
             print(f"Resuming from {resume_from} (completed epoch {start_epoch})", flush=True)
 
@@ -397,19 +461,22 @@ def main():
         print(f"\n{'=' * 12} Epoch {epoch_label} {'=' * 12}", flush=True)
         print(f"Training: {len(train_data):,} images, {len(train_loader):,} batches", flush=True)
         batch_sampler.set_epoch(epoch)
-        train_losses, positive_count = run_epoch(
+        train_losses, positive_count, _ = run_epoch(
             model, train_loader, device, f"Train {epoch_label}", optimizer, scaler
         )
         print(f"Validation: {len(val_data):,} images, {len(val_loader):,} batches", flush=True)
-        validation_losses, _ = run_epoch(
+        validation_losses, _, validation_metrics = run_epoch(
             model, val_loader, device, f"Validate {epoch_label}"
         )
-        history_rows.append((epoch + 1, *train_losses, *validation_losses, positive_count))
+        precision, recall, f1 = validation_metrics
+        history_rows.append((epoch + 1, *train_losses, *validation_losses, positive_count,
+                             precision, recall, f1))
         with history_path.open("w", newline="", encoding="utf-8") as history_file:
             writer = csv.writer(history_file)
             writer.writerow(("epoch", "train_loss", "train_class", "train_box", "train_distance",
                              "validation_loss", "validation_class", "validation_box", "validation_distance",
-                             "train_positive_assignments"))
+                             "train_positive_assignments", "validation_precision",
+                             "validation_recall", "validation_f1"))
             writer.writerows(history_rows)
 
         is_best = validation_losses[0] < best_val_loss
@@ -425,7 +492,8 @@ def main():
             "history": history_rows,
             "loss_version": LOSS_VERSION,
             "settings": {"max_pixels": MAX_PIXELS, "loss_version": LOSS_VERSION,
-                         "model_config": str(MODEL_CONFIG_PATH), **architecture, **team_split},
+                         "model_config": str(MODEL_CONFIG_PATH), **architecture, **team_split,
+                         **evaluation_settings},
         }
         save_checkpoint(OUTPUT_DIR / "last_epoch.pt", checkpoint)
         if is_best:
@@ -436,6 +504,8 @@ def main():
               f"(class {train_losses[1]:.4f}, CIoU box {train_losses[2]:.4f}, normalized L1 {train_losses[3]:.4f})", flush=True)
         print(f"  Val loss:   {validation_losses[0]:.4f} "
               f"(class {validation_losses[1]:.4f}, CIoU box {validation_losses[2]:.4f}, normalized L1 {validation_losses[3]:.4f})", flush=True)
+        print(f"  Val detection @score {VALIDATION_SCORE_THRESHOLD:.2f}, IoU {VALIDATION_IOU_THRESHOLD:.2f}: "
+              f"precision {precision:.1%}, recall {recall:.1%}, F1 {f1:.1%}", flush=True)
         print(f"  Ground-truth boxes assigned: {positive_count:,}; best val loss: {best_val_loss:.4f}", flush=True)
         print(f"  Checkpoints: {OUTPUT_DIR / 'last_epoch.pt'} and {OUTPUT_DIR / 'best.pt'}", flush=True)
         last_epoch_seconds = epoch_seconds
