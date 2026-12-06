@@ -15,9 +15,13 @@ fsoco_analysis*.json
 checkpoints/
 runs/
 outputs/
+camera_frames/
 *.pt
 *.pth
 *.onnx
+kaggle_train_fsoco.ipynb
+kaggle_train_fsoco_grayscale.ipynb
+fsoco_bounding_boxes_train.zip
 
 # System files
 .DS_Store
